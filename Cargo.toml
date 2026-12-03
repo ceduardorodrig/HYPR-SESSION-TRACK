@@ -1,0 +1,18 @@
+[package]
+name = "hypr-session-track"
+version = "0.1.0"
+edition = "2024"
+description = "Event-sourced Hyprland session tracker (Rust std-only) and Lua workspace-aware restorer"
+license = "MIT"
+repository = "https://github.com/ceduardorodrig/hypr-session-track"
+readme = "README.md"
+keywords = ["hyprland", "session", "wayland", "lua", "systemd"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+# None. std only: zero external crates.
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true

@@ -1,0 +1,15 @@
+[Unit]
+Description=Event-sourced Hyprland session tracker (saved-session.json)
+Documentation=https://github.com/ceduardorodrig/hypr-session-track
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=@BINDIR@/hypr-session-track
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target
