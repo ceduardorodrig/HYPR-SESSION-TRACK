@@ -1,6 +1,6 @@
 [Unit]
 Description=Event-sourced Hyprland session tracker (saved-session.json)
-Documentation=https://github.com/ceduardorodrig/hypr-session-track
+Documentation=https://github.com/ceduardorodrig/HYPR-SESSION-TRACK
 PartOf=graphical-session.target
 After=graphical-session.target
 

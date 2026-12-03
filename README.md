@@ -15,7 +15,7 @@ Event-sourced Hyprland session tracker (Rust `std`-only) and workspace-aware Lua
 ## Installation
 
 ```sh
-git clone https://github.com/ceduardorodrig/hypr-session-track.git
+git clone https://github.com/ceduardorodrig/HYPR-SESSION-TRACK.git
 cd hypr-session-track
 ./scripts/install.sh
 systemctl --user daemon-reload
