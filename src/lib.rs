@@ -355,11 +355,13 @@ pub fn resolve_command_in(proc_root: &Path, class: &str, pid: u32) -> String {
 ///
 /// Order, first success wins:
 /// 1. `[class_commands]` override from `config.conf`, then built-in `cmd_for`;
-/// 2. `/proc/<pid>/cmdline` argv, shell-quoted, when argv[0] is launchable
+/// 2. desktop entry (`Exec=`) when the binary is under `/usr/lib*` or `/opt`,
+///    where a packaged wrapper carries env the ELF cannot start without;
+/// 3. `/proc/<pid>/cmdline` argv, shell-quoted, when argv[0] is launchable
 ///    (or, when argv[0] / exe is inside an AppImage `/.mount_` FUSE mount,
 ///    replacing argv[0] with `APPIMAGE` from `/proc/<pid>/environ`);
-/// 3. `/proc/<pid>/exe` (or `APPIMAGE` when exe is inside `/.mount_`);
-/// 4. the class verbatim.
+/// 4. `/proc/<pid>/exe` (or `APPIMAGE` when exe is inside `/.mount_`);
+/// 5. the class verbatim.
 ///
 /// Any I/O error (a process that vanished mid-read) just falls through.
 pub fn resolve_command_with_config(
@@ -367,6 +369,18 @@ pub fn resolve_command_with_config(
     class: &str,
     pid: u32,
     class_commands: &BTreeMap<String, String>,
+) -> String {
+    resolve_command_full(proc_root, class, pid, class_commands, None)
+}
+
+/// [`resolve_command_with_config`] with an injectable desktop-entry search path
+/// (`None` reads the real XDG application directories).
+fn resolve_command_full(
+    proc_root: &Path,
+    class: &str,
+    pid: u32,
+    class_commands: &BTreeMap<String, String>,
+    desktop_dirs: Option<&[PathBuf]>,
 ) -> String {
     if let Some(command) = class_commands.get(class) {
         return command.clone();
@@ -381,6 +395,9 @@ pub fn resolve_command_with_config(
 
         if let Some(mut argv) = read_cmdline(proc_root, pid) {
             if !exe_is_mount && launchable(&argv[0]) && !is_sandbox(&argv[0]) {
+                if let Some(command) = desktop_launcher(desktop_dirs, class, &argv[0]) {
+                    return command;
+                }
                 if let Some(command) = join_argv(&argv) {
                     return command;
                 }
@@ -399,6 +416,9 @@ pub fn resolve_command_with_config(
         }
         if let Some(exe) = exe_str {
             if !is_sandbox(&exe) {
+                if let Some(command) = desktop_launcher(desktop_dirs, class, &exe) {
+                    return command;
+                }
                 return shell_quote(&exe);
             }
             if is_appimage_mount(&exe)
@@ -531,6 +551,198 @@ fn join_argv(argv: &[String]) -> Option<String> {
     } else {
         Some(command)
     }
+}
+
+/// `true` for binaries under a system install prefix. Those are shipped next to
+/// a wrapper or a desktop entry that carries the environment they need, so the
+/// raw ELF is not a safe replay target (`/usr/lib/stremio/stremio` starts and
+/// dies without `SERVER_PATH`); `/usr/bin` and user paths are left untouched.
+fn is_system_install_path(program: &str) -> bool {
+    program.starts_with("/usr/lib/")
+        || program.starts_with("/usr/lib64/")
+        || program.starts_with("/opt/")
+}
+
+/// Desktop-entry fallback for a window whose binary lives in a system install
+/// prefix: prefer the packaged launcher over the ELF the wrapper execs.
+fn desktop_launcher(dirs: Option<&[PathBuf]>, class: &str, program: &str) -> Option<String> {
+    if !is_system_install_path(program) {
+        return None;
+    }
+    match dirs {
+        Some(dirs) => resolve_desktop_command_in(class, dirs),
+        None => {
+            let dirs = desktop_dirs();
+            resolve_desktop_command_in(class, &dirs)
+        }
+    }
+}
+
+/// XDG application directories, in precedence order (user first).
+fn desktop_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    match env::var_os("XDG_DATA_HOME") {
+        Some(home) => dirs.push(PathBuf::from(home).join("applications")),
+        None => {
+            if let Some(home) = env::var_os("HOME") {
+                dirs.push(PathBuf::from(home).join(".local/share/applications"));
+            }
+        }
+    }
+    let data_dirs =
+        env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".to_string());
+    for dir in data_dirs.split(':').filter(|dir| !dir.is_empty()) {
+        dirs.push(PathBuf::from(dir).join("applications"));
+    }
+    dirs
+}
+
+/// Resolves `class` to a launch command through its desktop entry: the entry
+/// whose file stem is the class first, then any entry declaring it as
+/// `StartupWMClass`.
+fn resolve_desktop_command_in(class: &str, dirs: &[PathBuf]) -> Option<String> {
+    if class.is_empty() {
+        return None;
+    }
+    let exact = format!("{class}.desktop");
+    for dir in dirs {
+        let Ok(content) = fs::read_to_string(dir.join(&exact)) else {
+            continue;
+        };
+        if let Some(command) = desktop_entry_command(&content) {
+            return Some(command);
+        }
+    }
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if desktop_entry_wm_class(&content).as_deref() == Some(class)
+                && let Some(command) = desktop_entry_command(&content)
+            {
+                return Some(command);
+            }
+        }
+    }
+    None
+}
+
+/// One `[Desktop Entry]` group's keys we care about, or `None` for a line that
+/// is not a `key = value` pair inside that group.
+fn desktop_entry_key_values(content: &str) -> Vec<(&str, &str)> {
+    let mut pairs = Vec::new();
+    let mut in_entry = false;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            pairs.push((key.trim(), value.trim()));
+        }
+    }
+    pairs
+}
+
+fn desktop_entry_wm_class(content: &str) -> Option<String> {
+    desktop_entry_key_values(content)
+        .into_iter()
+        .find(|(key, _)| *key == "StartupWMClass")
+        .map(|(_, value)| value.to_string())
+}
+
+/// Launch command of a desktop entry, or `None` when replaying it would not
+/// reproduce the window: `Terminal=true` needs a terminal wrapper,
+/// `DBusActivatable=true` starts through the session bus with no `Exec`, and a
+/// non-`Application` type has no window.
+fn desktop_entry_command(content: &str) -> Option<String> {
+    let pairs = desktop_entry_key_values(content);
+    let flag = |name: &str| {
+        pairs
+            .iter()
+            .any(|(key, value)| *key == name && value.eq_ignore_ascii_case("true"))
+    };
+    if flag("Terminal") || flag("DBusActivatable") {
+        return None;
+    }
+    if pairs
+        .iter()
+        .find(|(key, _)| *key == "Type")
+        .is_some_and(|(_, value)| *value != "Application")
+    {
+        return None;
+    }
+    let exec = pairs
+        .iter()
+        .find(|(key, _)| *key == "Exec")
+        .map(|(_, value)| *value)?;
+    let argv = parse_desktop_exec(exec)?;
+    if !launchable(&argv[0]) {
+        return None;
+    }
+    join_argv(&argv)
+}
+
+/// Splits a desktop entry `Exec=` value into argv: double quotes group an
+/// argument, `\\` escapes inside them, and field codes (`%u`, `%f`, `%i`, …)
+/// are dropped instead of being passed through literally.
+fn parse_desktop_exec(value: &str) -> Option<Vec<String>> {
+    let mut argv = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut pending = false;
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                pending = true;
+            }
+            '\\' if quoted => {
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                    pending = true;
+                }
+            }
+            ch if ch.is_whitespace() && !quoted => {
+                if pending && !current.is_empty() {
+                    argv.push(std::mem::take(&mut current));
+                }
+                pending = false;
+            }
+            '%' => match chars.next() {
+                Some('%') => {
+                    current.push('%');
+                    pending = true;
+                }
+                Some(_field_code) => {}
+                None => {
+                    current.push('%');
+                    pending = true;
+                }
+            },
+            ch => {
+                current.push(ch);
+                pending = true;
+            }
+        }
+    }
+    if pending && !current.is_empty() {
+        argv.push(current);
+    }
+    if argv.is_empty() { None } else { Some(argv) }
 }
 
 /// Continuously maintained window set plus the workspace address -> name map.
@@ -1636,6 +1848,114 @@ org.example.App = "/usr/local/bin/example --flag"
             Ok(PathBuf::from("/home/alice/.config/hypr/saved-session.json"))
         );
         assert!(xdg_config_home(None, None).is_err());
+    }
+
+    #[test]
+    fn desktop_exec_drops_field_codes_and_honours_quotes() {
+        assert_eq!(
+            parse_desktop_exec("stremio %u"),
+            Some(vec!["stremio".to_string()])
+        );
+        assert_eq!(
+            parse_desktop_exec("\"/opt/App With Space/run\" --flag %F %U"),
+            Some(vec![
+                "/opt/App With Space/run".to_string(),
+                "--flag".to_string()
+            ])
+        );
+        assert_eq!(
+            parse_desktop_exec("sh -c \"echo 100%%\""),
+            Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo 100%".to_string()
+            ])
+        );
+        assert_eq!(parse_desktop_exec("%u"), None);
+    }
+
+    #[test]
+    fn desktop_entry_command_rejects_entries_that_would_not_replay() {
+        let terminal = "[Desktop Entry]\nType=Application\nTerminal=true\nExec=/bin/echo hi\n";
+        assert_eq!(desktop_entry_command(terminal), None);
+        let dbus = "[Desktop Entry]\nType=Application\nDBusActivatable=true\nExec=/bin/echo hi\n";
+        assert_eq!(desktop_entry_command(dbus), None);
+        let link = "[Desktop Entry]\nType=Link\nURL=https://example.invalid\n";
+        assert_eq!(desktop_entry_command(link), None);
+        // Keys outside [Desktop Entry] (e.g. [Desktop Action new]) are ignored.
+        let action_only = "[Desktop Action new]\nExec=/bin/false\n";
+        assert_eq!(desktop_entry_command(action_only), None);
+
+        let application = "[Desktop Entry]\nType=Application\nExec=/bin/echo hi %u\n";
+        assert_eq!(
+            desktop_entry_command(application),
+            Some("/bin/echo hi".to_string())
+        );
+    }
+
+    #[test]
+    fn desktop_entry_replaces_a_usr_lib_binary_but_not_a_usr_bin_one() {
+        let dir = scratch_dir("desktop");
+        let apps = dir.join("apps");
+        assert!(fs::create_dir_all(&apps).is_ok());
+        assert!(
+            fs::write(
+                apps.join("com.stremio.Stremio.desktop"),
+                "[Desktop Entry]\nType=Application\nExec=/bin/echo stremio %u\n"
+            )
+            .is_ok()
+        );
+
+        // argv[0] under /usr/lib: the packaged launcher wins over the ELF.
+        let proc_lib = dir.join("proc_lib");
+        assert!(fs::create_dir_all(proc_lib.join("70")).is_ok());
+        assert!(fs::write(proc_lib.join("70/cmdline"), b"/usr/lib/stremio/stremio\0").is_ok());
+        let dirs = [apps];
+        assert_eq!(
+            resolve_command_full(
+                &proc_lib,
+                "com.stremio.Stremio",
+                70,
+                &BTreeMap::new(),
+                Some(&dirs)
+            ),
+            "/bin/echo stremio"
+        );
+
+        // argv[0] under /usr/bin: untouched, no desktop lookup.
+        let proc_bin = dir.join("proc_bin");
+        assert!(fs::create_dir_all(proc_bin.join("71")).is_ok());
+        assert!(fs::write(proc_bin.join("71/cmdline"), b"/bin/echo\0hi\0").is_ok());
+        assert_eq!(
+            resolve_command_full(
+                &proc_bin,
+                "com.stremio.Stremio",
+                71,
+                &BTreeMap::new(),
+                Some(&dirs)
+            ),
+            "/bin/echo hi"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_entry_falls_back_to_startup_wm_class() {
+        let dir = scratch_dir("wmclass");
+        assert!(
+            fs::write(
+                dir.join("weird-stem.desktop"),
+                "[Desktop Entry]\nType=Application\nExec=/bin/echo wm %u\n\
+                 StartupWMClass=com.stremio.Stremio\n"
+            )
+            .is_ok()
+        );
+        let dirs = [dir.clone()];
+        assert_eq!(
+            resolve_desktop_command_in("com.stremio.Stremio", &dirs),
+            Some("/bin/echo wm".to_string())
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Isolated directory under the session temp root.
