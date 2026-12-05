@@ -370,18 +370,22 @@ pub fn resolve_command_with_config(
     pid: u32,
     class_commands: &BTreeMap<String, String>,
 ) -> String {
-    resolve_command_full(proc_root, class, pid, class_commands, None)
+    resolve_command_full(proc_root, class, pid, class_commands, None, None)
 }
 
 /// [`resolve_command_with_config`] with an injectable desktop-entry search path
-/// (`None` reads the real XDG application directories).
+/// (`None` reads the real XDG application directories) and an injectable
+/// "this program exists and is executable" probe (`None` stats the filesystem).
 fn resolve_command_full(
     proc_root: &Path,
     class: &str,
     pid: u32,
     class_commands: &BTreeMap<String, String>,
     desktop_dirs: Option<&[PathBuf]>,
+    launch_probe: Option<&dyn Fn(&str) -> bool>,
 ) -> String {
+    let is_launchable =
+        |program: &str| launch_probe.map_or_else(|| launchable(program), |probe| probe(program));
     if let Some(command) = class_commands.get(class) {
         return command.clone();
     }
@@ -394,7 +398,7 @@ fn resolve_command_full(
         let exe_is_mount = exe_str.as_deref().is_some_and(is_appimage_mount);
 
         if let Some(mut argv) = read_cmdline(proc_root, pid) {
-            if !exe_is_mount && launchable(&argv[0]) && !is_sandbox(&argv[0]) {
+            if !exe_is_mount && is_launchable(&argv[0]) && !is_sandbox(&argv[0]) {
                 if let Some(command) = desktop_launcher(desktop_dirs, class, &argv[0]) {
                     return command;
                 }
@@ -403,7 +407,7 @@ fn resolve_command_full(
                 }
             } else if (is_appimage_mount(&argv[0]) || exe_is_mount)
                 && let Some(appimage) = read_appimage_env(proc_root, pid)
-                && launchable(&appimage)
+                && is_launchable(&appimage)
             {
                 if argv[1..].iter().any(|arg| is_appimage_mount(arg)) {
                     return shell_quote(&appimage);
@@ -423,7 +427,7 @@ fn resolve_command_full(
             }
             if is_appimage_mount(&exe)
                 && let Some(appimage) = read_appimage_env(proc_root, pid)
-                && launchable(&appimage)
+                && is_launchable(&appimage)
             {
                 return shell_quote(&appimage);
             }
@@ -1907,17 +1911,22 @@ org.example.App = "/usr/local/bin/example --flag"
         );
 
         // argv[0] under /usr/lib: the packaged launcher wins over the ELF.
+        // The probe stands in for the install: a CI runner has no Stremio, and
+        // the decision under test is the /usr/lib prefix, not the host's packages.
         let proc_lib = dir.join("proc_lib");
         assert!(fs::create_dir_all(proc_lib.join("70")).is_ok());
         assert!(fs::write(proc_lib.join("70/cmdline"), b"/usr/lib/stremio/stremio\0").is_ok());
         let dirs = [apps];
+        let installed =
+            |program: &str| program == "/usr/lib/stremio/stremio" || launchable(program);
         assert_eq!(
             resolve_command_full(
                 &proc_lib,
                 "com.stremio.Stremio",
                 70,
                 &BTreeMap::new(),
-                Some(&dirs)
+                Some(&dirs),
+                Some(&installed)
             ),
             "/bin/echo stremio"
         );
@@ -1932,7 +1941,8 @@ org.example.App = "/usr/local/bin/example --flag"
                 "com.stremio.Stremio",
                 71,
                 &BTreeMap::new(),
-                Some(&dirs)
+                Some(&dirs),
+                Some(&installed)
             ),
             "/bin/echo hi"
         );
