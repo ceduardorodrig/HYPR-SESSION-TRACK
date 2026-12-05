@@ -1,5 +1,7 @@
 # hypr-session-track
 
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue?style=flat-square)](LICENSE)
+
 Event-sourced Hyprland session tracker (Rust `std`-only) and workspace-aware Lua restorer.
 
 `hypr-session-track` keeps `$XDG_CONFIG_HOME/hypr/saved-session.json` continuously accurate from the Hyprland event socket (`.socket2.sock`), so `lua/session-restore.lua` restores the same apps on the same workspaces after a reboot or crash — without polling timers or unreliable shutdown hooks.
@@ -87,7 +89,11 @@ See [`examples/psicopompo-autostart.lua`](examples/psicopompo-autostart.lua) for
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+**GPL-3.0-only** — see [`LICENSE`](LICENSE). Copyright (C) 2026 Carlos Eduardo Rodrigues (SUMÆNIMÁ).
+
+Copyleft by policy: you may run, study, share and modify this software at no cost, and every
+distributed derivative must stay under the same licence. Permissive licences (MIT/Apache) are not
+used for SUMÆNIMÁ public tools.
 
 <div align="center">
 
