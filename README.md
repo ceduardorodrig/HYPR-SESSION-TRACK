@@ -10,8 +10,8 @@ Event-sourced Wayland session tracker for **Hyprland** and **Umbriel** (Rust `st
 
 - **Zero external crates & crash-durable writes:** Rust `std`-only, `#![forbid(unsafe_code)]`, atomic writes (temp file `sync_all` + `.prev` backup + rename + parent-directory `fsync` durability).
 - **Multi-compositor (`--compositor <auto|hyprland|umbriel>`):** auto-detects Umbriel (`UMBRIEL_SOCKET`) or Hyprland (`HYPRLAND_INSTANCE_SIGNATURE`) and supports explicit override.
-- **Event-sourced:** on Hyprland, seeds from `hyprctl workspaces`/`hyprctl clients` and follows `.socket2.sock` (`openwindow`, `closewindow`, `movewindow(v2)`, `renameworkspace`, workspace events). On Umbriel, seeds from `umbriel msg windows` and follows `umbriel msg subscribe`.
-- **Umbriel native restore (`--restore`):** generates `$XDG_CONFIG_HOME/umbriel/session-restore.toml` with `[[window_rule]]` entries (`match.at_startup = true`, `match.app_id`, `action.workspace`), validates with `umbriel config validate`, reloads with `umbriel msg config-reload`, and spawns each saved command via `umbriel msg spawn`.
+- **Event-sourced:** on Hyprland, seeds from `hyprctl workspaces`/`hyprctl clients` and follows `.socket2.sock` (`openwindow`, `closewindow`, `movewindow(v2)`, `renameworkspace`, workspace events). On Umbriel, seeds from `umbriel workspaces --json` and `umbriel windows --json`, and follows `umbriel subscribe windows,workspaces`.
+- **Umbriel native restore (`--restore`):** generates `$XDG_CONFIG_HOME/umbriel/session-restore.toml` with `[[window_rule]]` entries (`match.at_startup = true`, `match.app_id`, `default_workspace`), validates with `umbriel config validate`, reloads with `umbriel msg config-reload`, and spawns each saved command via `umbriel msg spawn`.
 - **AppImage & sandbox aware:** resolves `/proc/<pid>/cmdline` and `/proc/<pid>/exe`, detects AppImage FUSE mounts (`/.mount_`) and recovers `APPIMAGE` from `/proc/<pid>/environ` (dropping dead mount paths from `argv[1..]`), and ignores `bwrap`/Flatpak shims.
 - **Desktop-entry aware:** a binary under `/usr/lib*` or `/opt` is restored through the `Exec=` of its desktop entry (matched by class stem, then by `StartupWMClass`), because such packages ship a wrapper that exports environment the ELF cannot start without. `%u`/`%f` field codes are dropped and `Terminal=true`/`DBusActivatable=true` entries are skipped. `/usr/bin` and user paths are never rewritten.
 - **`BootSettleGuard`:** protects an existing non-empty `saved-session.json` from being overwritten by a smaller partial session during the startup settle window (`boot_settle_secs`, default `30`s) until either the pre-boot entry count is reached or the window expires.
@@ -27,7 +27,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now hypr-session-track.service
 ```
 
-By default `scripts/install.sh` installs the binary to `~/.local/bin/hypr-session-track` (override with `BINDIR=/usr/local/bin`) and the systemd user unit to `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/hypr-session-track.service`.
+By default `scripts/install.sh` installs the binary to `/usr/local/bin/session-track` with a `hypr-session-track -> session-track` symlink (override with `BINDIR=$HOME/.local/bin`) and the systemd user unit to `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/hypr-session-track.service`.
 
 ## CLI Flags
 

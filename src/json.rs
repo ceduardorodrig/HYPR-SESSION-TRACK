@@ -33,6 +33,13 @@ impl JsonValue {
         }
     }
 
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
@@ -42,9 +49,7 @@ impl JsonValue {
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Number(n) if *n >= 0.0 && n.is_finite() && n.fract() == 0.0 => {
-                Some(*n as u64)
-            }
+            Self::Number(n) if *n >= 0.0 && n.is_finite() && n.fract() == 0.0 => Some(*n as u64),
             _ => None,
         }
     }
@@ -184,7 +189,10 @@ impl<'a> Parser<'a> {
                         }
                     }
                     other => {
-                        return Err(format!("invalid escape '\\{}' in JSON string", other as char));
+                        return Err(format!(
+                            "invalid escape '\\{}' in JSON string",
+                            other as char
+                        ));
                     }
                 }
                 continue;
@@ -207,8 +215,7 @@ impl<'a> Parser<'a> {
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| "truncated \\uXXXX escape".to_string())?;
         self.pos += 4;
-        u16::from_str_radix(slice, 16)
-            .map_err(|err| format!("invalid hex escape {slice:?}: {err}"))
+        u16::from_str_radix(slice, 16).map_err(|err| format!("invalid hex escape {slice:?}: {err}"))
     }
 
     fn parse_number(&mut self) -> Result<JsonValue, String> {

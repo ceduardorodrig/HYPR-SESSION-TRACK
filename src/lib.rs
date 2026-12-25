@@ -100,7 +100,10 @@ pub const SYSTEM_CLASSES: &[&str] = &[
     "",
     "xdg-desktop-portal-hyprland",
     "xdg-desktop-portal-gtk",
+    "xdg-desktop-portal-kde",
     "hyprlock",
+    "hyprpolkitagent",
+    "polkit-gnome-authentication-agent-1",
 ];
 
 /// How windows on `special` / `special:<name>` workspaces are handled.
@@ -272,14 +275,16 @@ fn unquote(val: &str) -> &str {
     }
 }
 
+fn non_empty_env_str(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|dir| !dir.is_empty())
+}
+
 /// Resolves `$XDG_CONFIG_HOME` with fallback to `$HOME/.config`.
 pub fn xdg_config_home(xdg: Option<&str>, home: Option<&str>) -> Result<PathBuf, String> {
-    if let Some(dir) = xdg.map(str::trim).filter(|dir| !dir.is_empty()) {
+    if let Some(dir) = non_empty_env_str(xdg) {
         return Ok(PathBuf::from(dir));
     }
-    let home_dir = home
-        .map(str::trim)
-        .filter(|dir| !dir.is_empty())
+    let home_dir = non_empty_env_str(home)
         .ok_or_else(|| "neither XDG_CONFIG_HOME nor HOME is set".to_string())?;
     Ok(PathBuf::from(home_dir).join(".config"))
 }
@@ -377,7 +382,7 @@ pub fn is_system_class(class: &str) -> bool {
 
 /// True for `special` / `special:<name>` workspaces.
 pub fn is_special_workspace(workspace: &str) -> bool {
-    workspace.starts_with("special")
+    workspace == "special" || workspace.starts_with("special:")
 }
 
 /// Numeric ordering key: named workspaces sort last, like `tonumber? // 99`.
@@ -427,14 +432,18 @@ pub fn resolve_command_in(proc_root: &Path, class: &str, pid: u32) -> String {
 /// `/proc/<pid>/exe`, and finally the class verbatim.
 ///
 /// Order, first success wins:
-/// 1. `[class_commands]` override from `config.conf`, then built-in `cmd_for`;
-/// 2. desktop entry (`Exec=`) when the binary is under `/usr/lib*` or `/opt`,
-///    where a packaged wrapper carries env the ELF cannot start without;
-/// 3. `/proc/<pid>/cmdline` argv, shell-quoted, when argv[0] is launchable
+/// 1. `[class_commands]` override from `config.conf`;
+/// 2. user-dir `.desktop` override (`$XDG_DATA_HOME/applications`) before built-in
+///    `cmd_for`, so user launcher flags (e.g. Steam) are preserved;
+/// 3. desktop entry (`Exec=`) when the binary (or its canonical symlink target)
+///    is under `/usr/lib*`, `/usr/share/`, or `/opt/`, where a packaged wrapper
+///    carries env the ELF cannot start without;
+/// 4. `/proc/<pid>/cmdline` argv, shell-quoted, when argv[0] is launchable
 ///    (or, when argv[0] / exe is inside an AppImage `/.mount_` FUSE mount,
 ///    replacing argv[0] with `APPIMAGE` from `/proc/<pid>/environ`);
-/// 4. `/proc/<pid>/exe` (or `APPIMAGE` when exe is inside `/.mount_`);
-/// 5. the class verbatim.
+/// 5. `/proc/<pid>/exe` (or `APPIMAGE` when exe is inside `/.mount_`);
+/// 6. desktop entry fallback (`resolve_desktop_command_in`);
+/// 7. the class verbatim.
 ///
 /// Any I/O error (a process that vanished mid-read) just falls through.
 pub fn resolve_command_with_config(
@@ -454,7 +463,7 @@ fn resolve_command_full(
     class: &str,
     pid: u32,
     class_commands: &BTreeMap<String, String>,
-    desktop_dirs: Option<&[PathBuf]>,
+    desktop_dirs_override: Option<&[PathBuf]>,
     launch_probe: Option<&dyn Fn(&str) -> bool>,
 ) -> String {
     let is_launchable =
@@ -463,6 +472,11 @@ fn resolve_command_full(
         return command.clone();
     }
     if let Some(command) = cmd_for(class) {
+        if let Some(override_cmd) =
+            user_desktop_override(desktop_dirs_override, class, command, &is_launchable)
+        {
+            return override_cmd;
+        }
         return command.to_string();
     }
     if pid > 0 {
@@ -472,7 +486,9 @@ fn resolve_command_full(
 
         if let Some(mut argv) = read_cmdline(proc_root, pid) {
             if !exe_is_mount && is_launchable(&argv[0]) && !is_sandbox(&argv[0]) {
-                if let Some(command) = desktop_launcher(desktop_dirs, class, &argv[0]) {
+                if let Some(command) =
+                    desktop_launcher(desktop_dirs_override, class, &argv[0], &is_launchable)
+                {
                     return command;
                 }
                 if let Some(command) = join_argv(&argv) {
@@ -493,7 +509,9 @@ fn resolve_command_full(
         }
         if let Some(exe) = exe_str {
             if !is_sandbox(&exe) {
-                if let Some(command) = desktop_launcher(desktop_dirs, class, &exe) {
+                if let Some(command) =
+                    desktop_launcher(desktop_dirs_override, class, &exe, &is_launchable)
+                {
                     return command;
                 }
                 return shell_quote(&exe);
@@ -505,6 +523,9 @@ fn resolve_command_full(
                 return shell_quote(&appimage);
             }
         }
+    }
+    if let Some(command) = desktop_lookup(desktop_dirs_override, class, &is_launchable) {
+        return command;
     }
     class.to_string()
 }
@@ -541,7 +562,7 @@ fn read_appimage_env(proc_root: &Path, pid: u32) -> Option<String> {
 }
 
 /// argv[0] is usable when it is an absolute executable or a bare name on PATH.
-fn launchable(program: &str) -> bool {
+pub fn launchable(program: &str) -> bool {
     if program.is_empty() {
         return false;
     }
@@ -630,6 +651,61 @@ fn join_argv(argv: &[String]) -> Option<String> {
     }
 }
 
+/// Extracts the first POSIX-shell token from `cmd`, handling single quotes,
+/// double quotes, and backslash escapes. Returns `None` on empty input or
+/// unclosed quotes.
+pub fn first_shell_token(cmd: &str) -> Option<String> {
+    let mut chars = cmd.trim_start().chars().peekable();
+    let mut token = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut started = false;
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                started = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                started = true;
+            }
+            '\\' if !in_single => {
+                let escaped = chars.next()?;
+                if !(in_double && escaped == '\n') {
+                    token.push(escaped);
+                }
+                started = true;
+            }
+            ch if ch.is_whitespace() && !in_single && !in_double => break,
+            ch => {
+                token.push(ch);
+                started = true;
+            }
+        }
+    }
+
+    if in_single || in_double || !started || token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+/// Validates a saved restore entry's command with `probe`, falling back to a
+/// `.desktop` lookup for `entry.class` when the saved executable is missing.
+pub fn resolve_restore_command(
+    entry: &Entry,
+    dirs: &[PathBuf],
+    probe: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    if first_shell_token(&entry.cmd).is_some_and(|tok| probe(&tok)) {
+        return Some(entry.cmd.clone());
+    }
+    resolve_desktop_command_with_probe(&entry.class, dirs, probe)
+}
+
 /// `true` for binaries under a system install prefix. Those are shipped next to
 /// a wrapper or a desktop entry that carries the environment they need, so the
 /// raw ELF is not a safe replay target (`/usr/lib/stremio/stremio` starts and
@@ -637,79 +713,212 @@ fn join_argv(argv: &[String]) -> Option<String> {
 fn is_system_install_path(program: &str) -> bool {
     program.starts_with("/usr/lib/")
         || program.starts_with("/usr/lib64/")
+        || program.starts_with("/usr/share/")
         || program.starts_with("/opt/")
 }
 
-/// Desktop-entry fallback for a window whose binary lives in a system install
-/// prefix: prefer the packaged launcher over the ELF the wrapper execs.
-fn desktop_launcher(dirs: Option<&[PathBuf]>, class: &str, program: &str) -> Option<String> {
-    if !is_system_install_path(program) {
-        return None;
+fn matches_system_install_path(program: &str) -> bool {
+    if is_system_install_path(program) {
+        return true;
     }
+    if program.contains('/')
+        && let Ok(resolved) = fs::canonicalize(program)
+    {
+        return is_system_install_path(&resolved.to_string_lossy());
+    }
+    false
+}
+
+fn desktop_lookup(
+    dirs: Option<&[PathBuf]>,
+    class: &str,
+    probe: &dyn Fn(&str) -> bool,
+) -> Option<String> {
     match dirs {
-        Some(dirs) => resolve_desktop_command_in(class, dirs),
+        Some(dirs) => resolve_desktop_command_with_probe(class, dirs, probe),
         None => {
             let dirs = desktop_dirs();
-            resolve_desktop_command_in(class, &dirs)
+            resolve_desktop_command_with_probe(class, &dirs, probe)
         }
     }
 }
 
-/// XDG application directories, in precedence order (user first).
-fn desktop_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    match env::var_os("XDG_DATA_HOME") {
-        Some(home) => dirs.push(PathBuf::from(home).join("applications")),
-        None => {
-            if let Some(home) = env::var_os("HOME") {
-                dirs.push(PathBuf::from(home).join(".local/share/applications"));
-            }
+fn user_desktop_override(
+    dirs: Option<&[PathBuf]>,
+    class: &str,
+    builtin_cmd: &str,
+    probe: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let owned;
+    let user_dirs: &[PathBuf] = match dirs {
+        Some(dirs) => {
+            let first = dirs.first()?;
+            std::slice::from_ref(first)
         }
+        None => {
+            let xdg_data_home = env::var("XDG_DATA_HOME").ok();
+            let home = env::var("HOME").ok();
+            owned = user_desktop_dir_from(xdg_data_home.as_deref(), home.as_deref())?;
+            std::slice::from_ref(&owned)
+        }
+    };
+    if let Some(cmd) = resolve_desktop_command_with_probe(class, user_dirs, probe) {
+        return Some(cmd);
     }
-    let data_dirs =
-        env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".to_string());
-    for dir in data_dirs.split(':').filter(|dir| !dir.is_empty()) {
-        dirs.push(PathBuf::from(dir).join("applications"));
+    if class.starts_with("steam_app_") {
+        return resolve_desktop_command_with_probe(builtin_cmd, user_dirs, probe);
+    }
+    None
+}
+
+/// Desktop-entry fallback for a window whose binary lives in a system install
+/// prefix (directly or after `fs::canonicalize`): prefer the packaged launcher
+/// over the ELF the wrapper execs.
+fn desktop_launcher(
+    dirs: Option<&[PathBuf]>,
+    class: &str,
+    program: &str,
+    probe: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    if !matches_system_install_path(program) {
+        return None;
+    }
+    desktop_lookup(dirs, class, probe)
+}
+
+fn user_desktop_dir_from(xdg_data_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(dir) = non_empty_env_str(xdg_data_home) {
+        return Some(PathBuf::from(dir).join("applications"));
+    }
+    non_empty_env_str(home).map(|h| PathBuf::from(h).join(".local/share/applications"))
+}
+
+fn desktop_dirs_from(
+    xdg_data_home: Option<&str>,
+    xdg_data_dirs: Option<&str>,
+    home: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(user_dir) = user_desktop_dir_from(xdg_data_home, home) {
+        dirs.push(user_dir);
+    }
+    let configured: Vec<&str> = non_empty_env_str(xdg_data_dirs)
+        .map(|val| {
+            val.split(':')
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !configured.is_empty() {
+        for dir in configured {
+            dirs.push(PathBuf::from(dir).join("applications"));
+        }
+    } else {
+        if let Some(h) = non_empty_env_str(home) {
+            dirs.push(PathBuf::from(h).join(".local/share/flatpak/exports/share/applications"));
+        }
+        dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+        dirs.push(PathBuf::from("/usr/local/share/applications"));
+        dirs.push(PathBuf::from("/usr/share/applications"));
     }
     dirs
 }
 
-/// Resolves `class` to a launch command through its desktop entry: the entry
-/// whose file stem is the class first, then any entry declaring it as
-/// `StartupWMClass`.
-fn resolve_desktop_command_in(class: &str, dirs: &[PathBuf]) -> Option<String> {
+/// XDG application directories, in precedence order (user first).
+pub fn desktop_dirs() -> Vec<PathBuf> {
+    let xdg_data_home = env::var("XDG_DATA_HOME").ok();
+    let xdg_data_dirs = env::var("XDG_DATA_DIRS").ok();
+    let home = env::var("HOME").ok();
+    desktop_dirs_from(
+        xdg_data_home.as_deref(),
+        xdg_data_dirs.as_deref(),
+        home.as_deref(),
+    )
+}
+
+/// Resolves `class` to a launch command through its desktop entry.
+pub fn resolve_desktop_command_in(class: &str, dirs: &[PathBuf]) -> Option<String> {
+    resolve_desktop_command_with_probe(class, dirs, &launchable)
+}
+
+/// Resolves `class` to a launch command with priority:
+/// exact stem -> case-insensitive stem -> exact `StartupWMClass` ->
+/// case-insensitive `StartupWMClass`, preferring `NoDisplay != true` within
+/// each tier and sorting `read_dir` paths deterministically.
+fn resolve_desktop_command_with_probe(
+    class: &str,
+    dirs: &[PathBuf],
+    probe: &dyn Fn(&str) -> bool,
+) -> Option<String> {
     if class.is_empty() {
         return None;
     }
     let exact = format!("{class}.desktop");
-    for dir in dirs {
+    // (tier, no_display, dir_idx) -> command
+    let mut best: Option<((u8, bool, usize), String)> = None;
+
+    for (dir_idx, dir) in dirs.iter().enumerate() {
         let Ok(content) = fs::read_to_string(dir.join(&exact)) else {
             continue;
         };
-        if let Some(command) = desktop_entry_command(&content) {
-            return Some(command);
+        let pairs = desktop_entry_key_values(&content);
+        if let Some((cmd, no_display)) = desktop_entry_command_from_pairs(&pairs, probe) {
+            if !no_display {
+                return Some(cmd);
+            }
+            let key = (0, true, dir_idx);
+            if best.as_ref().is_none_or(|(best_key, _)| key < *best_key) {
+                best = Some((key, cmd));
+            }
         }
     }
-    for dir in dirs {
+
+    for (dir_idx, dir) in dirs.iter().enumerate() {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("desktop"))
+            .collect();
+        paths.sort();
+
+        for path in paths {
+            if path.file_name().and_then(|name| name.to_str()) == Some(exact.as_str()) {
                 continue;
             }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
-            if desktop_entry_wm_class(&content).as_deref() == Some(class)
-                && let Some(command) = desktop_entry_command(&content)
-            {
-                return Some(command);
+            let pairs = desktop_entry_key_values(&content);
+            let wm_class = desktop_entry_value(&pairs, "StartupWMClass");
+            let tier = if stem.eq_ignore_ascii_case(class) {
+                1
+            } else if wm_class == Some(class) {
+                2
+            } else if wm_class.is_some_and(|wm| wm.eq_ignore_ascii_case(class)) {
+                3
+            } else {
+                continue;
+            };
+            let no_display = desktop_entry_flag(&pairs, "NoDisplay");
+            let key = (tier, no_display, dir_idx);
+            if best.as_ref().is_some_and(|(best_key, _)| *best_key <= key) {
+                continue;
+            }
+            if let Some((cmd, _)) = desktop_entry_command_from_pairs(&pairs, probe) {
+                best = Some((key, cmd));
             }
         }
     }
-    None
+
+    best.map(|(_, cmd)| cmd)
 }
 
 /// One `[Desktop Entry]` group's keys we care about, or `None` for a line that
@@ -733,91 +942,144 @@ fn desktop_entry_key_values(content: &str) -> Vec<(&str, &str)> {
     pairs
 }
 
-fn desktop_entry_wm_class(content: &str) -> Option<String> {
-    desktop_entry_key_values(content)
-        .into_iter()
-        .find(|(key, _)| *key == "StartupWMClass")
-        .map(|(_, value)| value.to_string())
+fn desktop_entry_value<'a>(pairs: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| *value)
+}
+
+fn desktop_entry_flag(pairs: &[(&str, &str)], name: &str) -> bool {
+    pairs
+        .iter()
+        .any(|(key, value)| *key == name && value.eq_ignore_ascii_case("true"))
+}
+
+fn desktop_entry_command_from_pairs(
+    pairs: &[(&str, &str)],
+    probe: &dyn Fn(&str) -> bool,
+) -> Option<(String, bool)> {
+    if desktop_entry_flag(pairs, "Terminal") || desktop_entry_flag(pairs, "Hidden") {
+        return None;
+    }
+    if desktop_entry_value(pairs, "Type").is_some_and(|value| value != "Application") {
+        return None;
+    }
+    if let Some(try_exec) = desktop_entry_value(pairs, "TryExec").filter(|v| !v.is_empty())
+        && !probe(try_exec)
+    {
+        return None;
+    }
+    let exec = desktop_entry_value(pairs, "Exec")?;
+    let argv = parse_desktop_exec(exec)?;
+    if !probe(&argv[0]) {
+        return None;
+    }
+    let cmd = join_argv(&argv)?;
+    Some((cmd, desktop_entry_flag(pairs, "NoDisplay")))
 }
 
 /// Launch command of a desktop entry, or `None` when replaying it would not
 /// reproduce the window: `Terminal=true` needs a terminal wrapper,
-/// `DBusActivatable=true` starts through the session bus with no `Exec`, and a
+/// `Hidden=true` disables the entry, `TryExec=` must be launchable, and a
 /// non-`Application` type has no window.
+#[cfg(test)]
 fn desktop_entry_command(content: &str) -> Option<String> {
     let pairs = desktop_entry_key_values(content);
-    let flag = |name: &str| {
-        pairs
-            .iter()
-            .any(|(key, value)| *key == name && value.eq_ignore_ascii_case("true"))
-    };
-    if flag("Terminal") || flag("DBusActivatable") {
-        return None;
+    desktop_entry_command_from_pairs(&pairs, &launchable).map(|(cmd, _)| cmd)
+}
+
+struct ExecToken {
+    buf: String,
+    pending: bool,
+    dropped_field: bool,
+    dropped_ci: bool,
+}
+
+impl ExecToken {
+    fn new() -> Self {
+        Self {
+            buf: String::new(),
+            pending: false,
+            dropped_field: false,
+            dropped_ci: false,
+        }
     }
-    if pairs
-        .iter()
-        .find(|(key, _)| *key == "Type")
-        .is_some_and(|(_, value)| *value != "Application")
-    {
-        return None;
+
+    fn push(&mut self, ch: char) {
+        self.buf.push(ch);
+        self.pending = true;
     }
-    let exec = pairs
-        .iter()
-        .find(|(key, _)| *key == "Exec")
-        .map(|(_, value)| *value)?;
-    let argv = parse_desktop_exec(exec)?;
-    if !launchable(&argv[0]) {
-        return None;
+
+    fn flush(&mut self, argv: &mut Vec<String>) {
+        if !self.pending {
+            return;
+        }
+        if self.dropped_field
+            && (self.buf.is_empty() || self.buf.ends_with('=') || self.buf.ends_with("://"))
+        {
+            if self.buf.is_empty()
+                && self.dropped_ci
+                && argv.last().is_some_and(|prev| {
+                    prev.starts_with('-') && prev.len() > 1 && !prev.contains('=')
+                })
+            {
+                argv.pop();
+            }
+        } else if !self.buf.is_empty() {
+            argv.push(std::mem::take(&mut self.buf));
+        }
+        self.buf.clear();
+        self.pending = false;
+        self.dropped_field = false;
+        self.dropped_ci = false;
     }
-    join_argv(&argv)
 }
 
 /// Splits a desktop entry `Exec=` value into argv: double quotes group an
-/// argument, `\\` escapes inside them, and field codes (`%u`, `%f`, `%i`, …)
-/// are dropped instead of being passed through literally.
+/// argument, `\\` escapes inside them, field codes (`%u`, `%f`, `%i`, `%c`, …)
+/// are stripped cleanly (including preceding flags for `%c`/`%i`, tokens left
+/// dangling at `=` or `://`, and Flatpak file-forwarding markers), and
+/// unclosed quotes are rejected.
 fn parse_desktop_exec(value: &str) -> Option<Vec<String>> {
     let mut argv = Vec::new();
-    let mut current = String::new();
+    let mut tok = ExecToken::new();
     let mut quoted = false;
-    let mut pending = false;
+    let mut any_dropped_field = false;
     let mut chars = value.chars();
     while let Some(ch) = chars.next() {
         match ch {
             '"' => {
                 quoted = !quoted;
-                pending = true;
+                tok.pending = true;
             }
             '\\' if quoted => {
                 if let Some(escaped) = chars.next() {
-                    current.push(escaped);
-                    pending = true;
+                    tok.push(escaped);
                 }
             }
-            ch if ch.is_whitespace() && !quoted => {
-                if pending && !current.is_empty() {
-                    argv.push(std::mem::take(&mut current));
-                }
-                pending = false;
-            }
+            ch if ch.is_whitespace() && !quoted => tok.flush(&mut argv),
             '%' => match chars.next() {
-                Some('%') => {
-                    current.push('%');
-                    pending = true;
+                Some('%') => tok.push('%'),
+                Some(field_code) => {
+                    tok.pending = true;
+                    tok.dropped_field = true;
+                    any_dropped_field = true;
+                    if matches!(field_code, 'c' | 'i') {
+                        tok.dropped_ci = true;
+                    }
                 }
-                Some(_field_code) => {}
-                None => {
-                    current.push('%');
-                    pending = true;
-                }
+                None => tok.push('%'),
             },
-            ch => {
-                current.push(ch);
-                pending = true;
-            }
+            ch => tok.push(ch),
         }
     }
-    if pending && !current.is_empty() {
-        argv.push(current);
+    if quoted {
+        return None;
+    }
+    tok.flush(&mut argv);
+    if any_dropped_field {
+        argv.retain(|part| !matches!(part.as_str(), "@@u" | "@@" | "--file-forwarding"));
     }
     if argv.is_empty() { None } else { Some(argv) }
 }
@@ -864,12 +1126,7 @@ impl Tracker {
             Compositor::Hyprland => SYSTEM_CLASSES,
             Compositor::Umbriel => umbriel::UMBRIEL_SYSTEM_CLASSES,
         };
-        builtin.contains(&class)
-            || self
-                .config
-                .extra_ignore_classes
-                .iter()
-                .any(|c| c == class)
+        builtin.contains(&class) || self.config.extra_ignore_classes.iter().any(|c| c == class)
     }
 
     /// Number of tracked windows (system classes included).
@@ -1196,8 +1453,9 @@ impl Tracker {
                 Ok(prev != self.workspaces && !self.windows.is_empty())
             }
             umbriel::UmbrielEvent::Windows(windows) => {
+                let prev = std::mem::take(&mut self.windows);
                 self.replace_windows(windows);
-                Ok(true)
+                Ok(prev != self.windows)
             }
             umbriel::UmbrielEvent::Ignore => Ok(false),
         }
@@ -1207,6 +1465,14 @@ impl Tracker {
     /// resolved command, preferring the lowest normal workspace (special
     /// workspaces handled per `config.special_workspace_target`).
     pub fn entries(&self) -> Vec<Entry> {
+        self.entries_with(Path::new("/proc"), None)
+    }
+
+    fn entries_with(
+        &self,
+        proc_root: &Path,
+        desktop_dirs_override: Option<&[PathBuf]>,
+    ) -> Vec<Entry> {
         // cmd -> (is_special, rank, workspace display name, class)
         let mut best: BTreeMap<String, (bool, i64, String, String)> = BTreeMap::new();
         for window in self.windows.values() {
@@ -1223,11 +1489,13 @@ impl Tracker {
                 continue;
             }
             let rank = workspace_rank(&name);
-            let cmd = resolve_command_with_config(
-                Path::new("/proc"),
+            let cmd = resolve_command_full(
+                proc_root,
                 &window.class,
                 window.pid,
                 &self.config.class_commands,
+                desktop_dirs_override,
+                None,
             );
             match best.get_mut(&cmd) {
                 Some(existing) => {
@@ -1358,6 +1626,7 @@ pub struct BootSettleGuard {
     started_at: Instant,
     settle_window: Duration,
     settled: bool,
+    last_refused_shrink: Option<(usize, usize)>,
 }
 
 impl BootSettleGuard {
@@ -1371,6 +1640,7 @@ impl BootSettleGuard {
             started_at,
             settle_window,
             settled: pre_boot_len == 0,
+            last_refused_shrink: None,
         }
     }
 
@@ -1387,16 +1657,29 @@ impl BootSettleGuard {
         self.settled
     }
 
+    /// Returns `true` when `(pre_boot_len, candidate_len)` differs from the
+    /// last logged refusal, deduplicating repeated shrink warnings.
+    pub fn should_log_refusal(&mut self, candidate_len: usize) -> bool {
+        let pair = (self.pre_boot_len, candidate_len);
+        if self.last_refused_shrink == Some(pair) {
+            return false;
+        }
+        self.last_refused_shrink = Some(pair);
+        true
+    }
+
     pub fn allow_write(&mut self, candidate_len: usize, now: Instant) -> bool {
         if self.settled {
             return true;
         }
         if candidate_len >= self.pre_boot_len {
             self.settled = true;
+            self.last_refused_shrink = None;
             return true;
         }
         if now.saturating_duration_since(self.started_at) >= self.settle_window {
             self.settled = true;
+            self.last_refused_shrink = None;
             return true;
         }
         false
@@ -1427,6 +1710,65 @@ pub fn prev_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".tmp.{}", std::process::id()));
+    PathBuf::from(name)
+}
+
+fn create_private_temp(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+fn rotate_prev(path: &Path, prev: &Path) -> io::Result<()> {
+    let prev_tmp = temp_path(prev);
+    let mut guard = TempFileGuard::new(prev_tmp.clone());
+    if let Err(link_err) = fs::hard_link(path, &prev_tmp) {
+        if link_err.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        let mut src = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let mut dst = create_private_temp(&prev_tmp)?;
+        io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+    }
+    fs::rename(&prev_tmp, prev)?;
+    guard.disarm();
+    Ok(())
+}
+
 /// Writes `content` atomically to `path`, optionally keeping the previous
 /// file as `.prev`. Syncs both the temp file and the parent directory so
 /// forced power-offs cannot lose the rename.
@@ -1440,20 +1782,18 @@ pub fn write_atomic(path: &Path, content: &str, keep_prev: bool) -> io::Result<(
     if !dir.as_os_str().is_empty() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let tmp = temp_path(path);
+    let mut guard = TempFileGuard::new(tmp.clone());
     {
-        let mut file = fs::File::create(&tmp)?;
+        let mut file = create_private_temp(&tmp)?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
     }
-    if keep_prev
-        && path.exists()
-        && let Err(err) = fs::copy(path, prev_path(path))
-    {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
+    if keep_prev {
+        rotate_prev(path, &prev_path(path))?;
     }
     fs::rename(&tmp, path)?;
+    guard.disarm();
     fs::File::open(sync_dir)?.sync_all()
 }
 
@@ -1483,11 +1823,19 @@ workspace 4 (web) on monitor HDMI-A-4:\n\tmonitorID: 0\n\twindows: 0\n";
     /// Workspace rendered for a command, independent of entry order.
     fn workspace_of(tracker: &Tracker, cmd: &str) -> String {
         tracker
-            .entries()
+            .entries_with(Path::new("/proc"), Some(&[]))
             .into_iter()
             .find(|entry| entry.cmd == cmd)
             .map(|entry| entry.workspace)
             .unwrap_or_default()
+    }
+
+    fn hermetic_entries(tracker: &Tracker) -> Vec<Entry> {
+        tracker.entries_with(Path::new("/proc"), Some(&[]))
+    }
+
+    fn hermetic_json(tracker: &Tracker) -> String {
+        render_json(&hermetic_entries(tracker))
     }
 
     #[test]
@@ -1495,7 +1843,7 @@ workspace 4 (web) on monitor HDMI-A-4:\n\tmonitorID: 0\n\twindows: 0\n";
         let mut tracker = Tracker::new();
         assert_eq!(tracker.seed_workspaces_from_hyprctl(WORKSPACES), 3);
         assert_eq!(tracker.seed_from_hyprctl(CLIENTS), 3);
-        let entries = tracker.entries();
+        let entries = hermetic_entries(&tracker);
         assert_eq!(entries.len(), 2, "portal must be filtered: {entries:?}");
         assert!(entries.contains(&Entry {
             workspace: "3".to_string(),
@@ -1513,7 +1861,7 @@ workspace 4 (web) on monitor HDMI-A-4:\n\tmonitorID: 0\n\twindows: 0\n";
         assert!(tracker.apply_event("openwindow>>7623ff04bc42,4,zen,second zen"));
         assert!(!tracker.apply_event("workspacev2>>3,3"));
         assert_eq!(
-            tracker.to_json(),
+            hermetic_json(&tracker),
             "[\n  {\n    \"workspace\": \"2\",\n    \"cmd\": \"kitty\",\n    \"class\": \"kitty\"\n  },\n  \
              {\n    \"workspace\": \"3\",\n    \"cmd\": \"zen-browser\",\n    \"class\": \"zen\"\n  }\n]\n"
         );
@@ -1526,7 +1874,7 @@ workspace 4 (web) on monitor HDMI-A-4:\n\tmonitorID: 0\n\twindows: 0\n";
         tracker.seed_from_hyprctl(CLIENTS);
         assert!(tracker.apply_event("movewindow>>0xAAA111,5"));
         assert!(tracker.apply_event("openwindow>>d4,6,steam,Steam"));
-        let entries = tracker.entries();
+        let entries = hermetic_entries(&tracker);
         assert_eq!(entries.len(), 3, "nothing was closed: {entries:?}");
         assert!(
             entries
@@ -1547,12 +1895,12 @@ workspace 4 (web) on monitor HDMI-A-4:\n\tmonitorID: 0\n\twindows: 0\n";
             let line = format!("openwindow>>addr{index},1,app{index},title");
             assert!(tracker.apply_event(&line));
         }
-        assert_eq!(tracker.entries().len(), 10);
+        assert_eq!(hermetic_entries(&tracker).len(), 10);
         for index in 0..9 {
             let line = format!("closewindow>>addr{index}");
             assert!(tracker.apply_event(&line));
         }
-        let entries = tracker.entries();
+        let entries = hermetic_entries(&tracker);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].cmd, "app9");
     }
@@ -1565,7 +1913,7 @@ workspace 4 (web) on monitor HDMI-A-4:\n\tmonitorID: 0\n\twindows: 0\n";
             tracker.apply_event(&line);
         }
         tracker.apply_event("openwindow>>ok,2,md.obsidian.Obsidian,Obsidian");
-        let entries = tracker.entries();
+        let entries = hermetic_entries(&tracker);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].cmd, "obsidian");
     }
@@ -1578,7 +1926,7 @@ workspace 4 (web) on monitor HDMI-A-4:\n\tmonitorID: 0\n\twindows: 0\n";
         tracker.apply_event("openwindow>>k9,10,kitty,ten");
         tracker.apply_event("openwindow>>o7,7,md.obsidian.Obsidian,notes");
         assert_eq!(
-            tracker.to_json(),
+            hermetic_json(&tracker),
             "[\n  {\n    \"workspace\": \"2\",\n    \"cmd\": \"kitty\",\n    \"class\": \"kitty\"\n  },\n  \
              {\n    \"workspace\": \"7\",\n    \"cmd\": \"obsidian\",\n    \"class\": \"md.obsidian.Obsidian\"\n  }\n]\n"
         );
@@ -1591,7 +1939,7 @@ workspace 4 (web) on monitor HDMI-A-4:\n\tmonitorID: 0\n\twindows: 0\n";
         tracker.apply_event("openwindow>>s2,special:special,kitty,term");
         tracker.apply_event("openwindow>>n3,4,kitty,term");
         assert_eq!(
-            tracker.to_json(),
+            hermetic_json(&tracker),
             "[\n  {\n    \"workspace\": \"4\",\n    \"cmd\": \"kitty\",\n    \"class\": \"kitty\"\n  },\n  \
              {\n    \"workspace\": \"1\",\n    \"cmd\": \"steam\",\n    \"class\": \"steam\"\n  }\n]\n"
         );
@@ -1602,7 +1950,7 @@ workspace 4 (web) on monitor HDMI-A-4:\n\tmonitorID: 0\n\twindows: 0\n";
         let mut tracker = Tracker::new();
         tracker.apply_event("openwindow>>g1,2,steam_app_123,Game");
         tracker.apply_event("openwindow>>s1,5,steam,Steam");
-        let entries = tracker.entries();
+        let entries = hermetic_entries(&tracker);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].workspace, "2");
         assert_eq!(entries[0].cmd, "steam");
@@ -1611,7 +1959,7 @@ workspace 4 (web) on monitor HDMI-A-4:\n\tmonitorID: 0\n\twindows: 0\n";
         let mut reverse = Tracker::new();
         reverse.apply_event("openwindow>>s1,5,steam,Steam");
         reverse.apply_event("openwindow>>g1,2,steam_app_123,Game");
-        let rev_entries = reverse.entries();
+        let rev_entries = hermetic_entries(&reverse);
         assert_eq!(rev_entries.len(), 1);
         assert_eq!(rev_entries[0].workspace, "2");
         assert_eq!(rev_entries[0].cmd, "steam");
@@ -1734,13 +2082,29 @@ workspace 4 (web) on monitor HDMI-A-4:\n\tmonitorID: 0\n\twindows: 0\n";
         // 45: argv[0] is not launchable and there is no exe -> class verbatim.
         assert!(fs::create_dir_all(root.join("45")).is_ok());
         assert!(fs::write(root.join("45/cmdline"), b"/nonexistent/app\0--x\0").is_ok());
-        assert_eq!(resolve_command_in(&root, "gale", 45), "gale");
+        assert_eq!(
+            resolve_command_full(&root, "gale", 45, &BTreeMap::new(), Some(&[]), None),
+            "gale"
+        );
 
         // Nothing in /proc: mapped class -> table, unmapped -> class.
-        assert_eq!(resolve_command_in(&root, "zen", 0), "zen-browser");
-        assert_eq!(resolve_command_in(&root, "kitty", 999_999), "kitty");
         assert_eq!(
-            resolve_command_in(&root, "org.keepassxc.KeePassXC", 999_999),
+            resolve_command_full(&root, "zen", 0, &BTreeMap::new(), Some(&[]), None),
+            "zen-browser"
+        );
+        assert_eq!(
+            resolve_command_full(&root, "kitty", 999_999, &BTreeMap::new(), Some(&[]), None),
+            "kitty"
+        );
+        assert_eq!(
+            resolve_command_full(
+                &root,
+                "org.keepassxc.KeePassXC",
+                999_999,
+                &BTreeMap::new(),
+                Some(&[]),
+                None
+            ),
             "org.keepassxc.KeePassXC"
         );
 
@@ -1888,6 +2252,10 @@ workspace 4 (web) on monitor HDMI-A-4:\n\tmonitorID: 0\n\twindows: 0\n";
         let mut guard = BootSettleGuard::with_start(5, Duration::from_secs(30), start);
 
         assert!(!guard.allow_write(1, start + Duration::from_secs(1)));
+        assert!(guard.should_log_refusal(1));
+        assert!(!guard.should_log_refusal(1));
+        assert!(guard.should_log_refusal(2));
+        assert!(!guard.should_log_refusal(2));
         assert!(!guard.allow_write(4, start + Duration::from_secs(29)));
 
         assert!(guard.allow_write(5, start + Duration::from_secs(10)));
@@ -2048,7 +2416,14 @@ org.example.App = "/usr/local/bin/example --flag"
         let terminal = "[Desktop Entry]\nType=Application\nTerminal=true\nExec=/bin/echo hi\n";
         assert_eq!(desktop_entry_command(terminal), None);
         let dbus = "[Desktop Entry]\nType=Application\nDBusActivatable=true\nExec=/bin/echo hi\n";
-        assert_eq!(desktop_entry_command(dbus), None);
+        assert_eq!(
+            desktop_entry_command(dbus),
+            Some("/bin/echo hi".to_string())
+        );
+        let dbus_no_exec = "[Desktop Entry]\nType=Application\nDBusActivatable=true\n";
+        assert_eq!(desktop_entry_command(dbus_no_exec), None);
+        let hidden = "[Desktop Entry]\nType=Application\nHidden=true\nExec=/bin/echo hi\n";
+        assert_eq!(desktop_entry_command(hidden), None);
         let link = "[Desktop Entry]\nType=Link\nURL=https://example.invalid\n";
         assert_eq!(desktop_entry_command(link), None);
         // Keys outside [Desktop Entry] (e.g. [Desktop Action new]) are ignored.
@@ -2150,7 +2525,7 @@ org.example.App = "/usr/local/bin/example --flag"
         assert_eq!(tracker.seed_umbriel_workspaces(workspaces_json), Ok(2));
         assert_eq!(tracker.seed_umbriel_windows(windows_json), Ok(3));
 
-        let entries = tracker.entries();
+        let entries = hermetic_entries(&tracker);
         assert_eq!(
             entries,
             vec![
@@ -2167,20 +2542,26 @@ org.example.App = "/usr/local/bin/example --flag"
             ]
         );
 
-        let ws_event = r#"{"event":"workspaces","data":[{"id":"ws-1","index":1},{"id":"ws-22","index":4}]}"#;
+        let ws_event =
+            r#"{"event":"workspaces","data":[{"id":"ws-1","index":1},{"id":"ws-22","index":4}]}"#;
         assert_eq!(tracker.apply_umbriel_event(ws_event), Ok(true));
         assert_eq!(workspace_of(&tracker, "steam"), "4");
 
         let win_event = r#"{"event":"windows","data":[{"id":"w5","app_id":"kitty","pid":0,"scratchpad":"","workspace":"ws-22"}]}"#;
         assert_eq!(tracker.apply_umbriel_event(win_event), Ok(true));
         assert_eq!(
-            tracker.entries(),
+            hermetic_entries(&tracker),
             vec![Entry {
                 workspace: "4".to_string(),
                 cmd: "kitty".to_string(),
                 class: "kitty".to_string(),
             }]
         );
+    }
+
+    fn assert_restore_toml(entries: &[Entry], body: &str) {
+        let expected = format!("# Generated by hypr-session-track --restore\n\n{body}");
+        assert_eq!(umbriel::generate_session_restore_toml(entries), expected);
     }
 
     #[test]
@@ -2203,18 +2584,16 @@ org.example.App = "/usr/local/bin/example --flag"
             },
         ];
 
-        let toml = umbriel::generate_session_restore_toml(&entries);
-        assert_eq!(
-            toml,
-            "# Generated by hypr-session-track --restore\n\n\
-             [[window_rule]]\n\
+        assert_restore_toml(
+            &entries,
+            "[[window_rule]]\n\
              match.at_startup = true\n\
              match.app_id = \"^md\\\\.obsidian\\\\.Obsidian$\"\n\
              default_workspace = 2\n\n\
              [[window_rule]]\n\
              match.at_startup = true\n\
              match.app_id = \"^kitty$\"\n\
-             default_workspace = 1\n"
+             default_workspace = 1\n",
         );
     }
 
@@ -2281,6 +2660,413 @@ org.example.App = "/usr/local/bin/example --flag"
             Ok(Some(Compositor::Hyprland))
         );
         assert!(parse_compositor_arg("sway").is_err());
+    }
+
+    #[test]
+    fn desktop_fallback_covers_pid_zero_sandbox_and_deleted_exe() {
+        let dir = scratch_dir("fallback");
+        let apps = dir.join("apps");
+        assert!(fs::create_dir_all(&apps).is_ok());
+        assert!(
+            fs::write(
+                apps.join("com.example.App.desktop"),
+                "[Desktop Entry]\nType=Application\nExec=/opt/app/launch --ok %U\n"
+            )
+            .is_ok()
+        );
+        let dirs = [apps];
+        let probe = |program: &str| program == "/opt/app/launch" || launchable(program);
+
+        // pid == 0
+        assert_eq!(
+            resolve_command_full(
+                &dir,
+                "com.example.App",
+                0,
+                &BTreeMap::new(),
+                Some(&dirs),
+                Some(&probe)
+            ),
+            "/opt/app/launch --ok"
+        );
+
+        // sandboxed bwrap cmdline with no valid exe
+        let proc_dir = dir.join("proc");
+        assert!(fs::create_dir_all(proc_dir.join("88")).is_ok());
+        assert!(
+            fs::write(
+                proc_dir.join("88/cmdline"),
+                b"/usr/bin/bwrap\0--ro-bind\0/\0/\0"
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            resolve_command_full(
+                &proc_dir,
+                "com.example.App",
+                88,
+                &BTreeMap::new(),
+                Some(&dirs),
+                Some(&probe)
+            ),
+            "/opt/app/launch --ok"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_launcher_matches_usr_share_and_canonical_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = scratch_dir("canonical");
+        let apps = dir.join("apps");
+        assert!(fs::create_dir_all(&apps).is_ok());
+        assert!(
+            fs::write(
+                apps.join("antigravity.desktop"),
+                "[Desktop Entry]\nType=Application\nExec=/bin/echo agy %U\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            fs::write(
+                apps.join("shareapp.desktop"),
+                "[Desktop Entry]\nType=Application\nExec=/bin/echo share\n"
+            )
+            .is_ok()
+        );
+        let dirs = [apps];
+        let probe = |program: &str| {
+            program == "/usr/share/shareapp/bin"
+                || program == "/usr/bin/antigravity"
+                || launchable(program)
+        };
+        assert_eq!(
+            desktop_launcher(Some(&dirs), "shareapp", "/usr/share/shareapp/bin", &probe),
+            Some("/bin/echo share".to_string())
+        );
+
+        // Symlink targeting a /usr/share/ or /opt/ path triggers canonical check
+        let link = dir.join("fake-bin");
+        let fake_target = dir.join("real-bin");
+        assert!(fs::write(&fake_target, b"#!/bin/sh\n").is_ok());
+        assert!(fs::set_permissions(&fake_target, fs::Permissions::from_mode(0o755)).is_ok());
+        assert!(symlink(&fake_target, &link).is_ok());
+        assert!(!matches_system_install_path(&link.to_string_lossy()));
+        assert!(matches_system_install_path("/usr/share/foo/bar"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_desktop_override_beats_builtin_class_commands_and_dedupes_steam() {
+        let dir = scratch_dir("user-override");
+        let user_apps = dir.join("user");
+        let sys_apps = dir.join("sys");
+        assert!(fs::create_dir_all(&user_apps).is_ok());
+        assert!(fs::create_dir_all(&sys_apps).is_ok());
+        assert!(
+            fs::write(
+                user_apps.join("steam.desktop"),
+                "[Desktop Entry]\nType=Application\nExec=/usr/bin/steam -cef-disable-gpu -pipewire %U\n"
+            )
+            .is_ok()
+        );
+        let dirs = [user_apps, sys_apps];
+        let probe = |program: &str| program == "/usr/bin/steam";
+        let resolve = |class: &str, cfg: &BTreeMap<String, String>| {
+            resolve_command_full(&dir, class, 0, cfg, Some(&dirs), Some(&probe))
+        };
+        let empty = BTreeMap::new();
+        assert_eq!(
+            resolve("steam", &empty),
+            "/usr/bin/steam -cef-disable-gpu -pipewire"
+        );
+        assert_eq!(
+            resolve("steam_app_123", &empty),
+            "/usr/bin/steam -cef-disable-gpu -pipewire"
+        );
+        let mut custom = BTreeMap::new();
+        custom.insert("steam".to_string(), "custom-steam".to_string());
+        assert_eq!(resolve("steam", &custom), "custom-steam");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_matching_priority_hidden_nodisplay_tryexec_and_sort() {
+        let dir = scratch_dir("priority");
+        let apps = dir.join("apps");
+        assert!(fs::create_dir_all(&apps).is_ok());
+        let probe = |program: &str| program == "/bin/ok";
+
+        // Hidden entry is skipped; TryExec missing is skipped.
+        assert!(
+            fs::write(
+                apps.join("MyApp.desktop"),
+                "[Desktop Entry]\nType=Application\nHidden=true\nExec=/bin/ok hidden\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            fs::write(
+                apps.join("myapp.desktop"),
+                "[Desktop Entry]\nType=Application\nTryExec=/bin/missing\nExec=/bin/ok badtry\n"
+            )
+            .is_ok()
+        );
+        // NoDisplay=true vs NoDisplay=false for StartupWMClass; visible wins.
+        assert!(
+            fs::write(
+                apps.join("a-hidden.desktop"),
+                "[Desktop Entry]\nType=Application\nNoDisplay=true\nStartupWMClass=MyApp\nExec=/bin/ok nodisplay\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            fs::write(
+                apps.join("z-visible.desktop"),
+                "[Desktop Entry]\nType=Application\nStartupWMClass=MyApp\nExec=/bin/ok visible\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            fs::write(
+                apps.join("ci-wm.desktop"),
+                "[Desktop Entry]\nType=Application\nStartupWMClass=myapp\nExec=/bin/ok ciwm\n"
+            )
+            .is_ok()
+        );
+
+        let dirs = [apps.clone()];
+        assert_eq!(
+            resolve_desktop_command_with_probe("MyApp", &dirs, &probe),
+            Some("/bin/ok visible".to_string())
+        );
+
+        // Case-insensitive stem beats exact StartupWMClass.
+        assert!(
+            fs::write(
+                apps.join("myapp.desktop"),
+                "[Desktop Entry]\nType=Application\nTryExec=/bin/ok\nExec=/bin/ok cistem\n"
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            resolve_desktop_command_with_probe("MyApp", &dirs, &probe),
+            Some("/bin/ok cistem".to_string())
+        );
+
+        // Case-insensitive StartupWMClass still matches when nothing better exists.
+        assert_eq!(
+            resolve_desktop_command_with_probe("OTHER", &dirs, &probe),
+            None
+        );
+        assert!(
+            fs::write(
+                apps.join("other-case.desktop"),
+                "[Desktop Entry]\nType=Application\nStartupWMClass=otherapp\nExec=/bin/ok other\n"
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            resolve_desktop_command_with_probe("OtherApp", &dirs, &probe),
+            Some("/bin/ok other".to_string())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_exec_strips_flatpak_markers_flags_dangling_and_unclosed_quotes() {
+        assert_eq!(
+            parse_desktop_exec(
+                "flatpak run --branch=stable --file-forwarding org.example.App @@u %U @@"
+            ),
+            Some(vec![
+                "flatpak".to_string(),
+                "run".to_string(),
+                "--branch=stable".to_string(),
+                "org.example.App".to_string(),
+            ])
+        );
+        assert_eq!(
+            parse_desktop_exec("app -qwindowtitle %c --icon %i --keep"),
+            Some(vec!["app".to_string(), "--keep".to_string()])
+        );
+        assert_eq!(
+            parse_desktop_exec("vlc VPN=%f bluray://%f --ok"),
+            Some(vec!["vlc".to_string(), "--ok".to_string()])
+        );
+        assert_eq!(parse_desktop_exec("app \"unclosed arg"), None);
+    }
+
+    #[test]
+    fn desktop_dirs_ignore_empty_env_and_include_flatpak_exports() {
+        let dirs = desktop_dirs_from(Some(""), Some(""), Some("/home/alice"));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/home/alice/.local/share/applications"),
+                PathBuf::from("/home/alice/.local/share/flatpak/exports/share/applications"),
+                PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+                PathBuf::from("/usr/local/share/applications"),
+                PathBuf::from("/usr/share/applications"),
+            ]
+        );
+        let custom = desktop_dirs_from(Some("/data"), Some("/s1::/s2"), Some("/home/alice"));
+        assert_eq!(
+            custom,
+            vec![
+                PathBuf::from("/data/applications"),
+                PathBuf::from("/s1/applications"),
+                PathBuf::from("/s2/applications"),
+            ]
+        );
+    }
+
+    #[test]
+    fn write_atomic_preserves_dotfiles_and_sets_mode_600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch_dir("atomic-dot");
+        let dotfile = dir.join(".saved-session.json");
+        assert!(write_atomic(&dotfile, "first\n", true).is_ok());
+        let mode = fs::metadata(&dotfile).map(|m| m.permissions().mode() & 0o777);
+        assert_eq!(mode.ok(), Some(0o600));
+        assert!(write_atomic(&dotfile, "second\n", true).is_ok());
+        assert_eq!(
+            fs::read_to_string(&dotfile).ok().as_deref(),
+            Some("second\n")
+        );
+        assert_eq!(
+            fs::read_to_string(prev_path(&dotfile)).ok().as_deref(),
+            Some("first\n")
+        );
+        assert!(!temp_path(&dotfile).exists());
+        let expected_tmp = dotfile.as_os_str().to_string_lossy().into_owned()
+            + ".tmp."
+            + &std::process::id().to_string();
+        assert_eq!(temp_path(&dotfile), PathBuf::from(expected_tmp));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_special_workspace_and_system_classes_updated() {
+        assert!(is_special_workspace("special"));
+        assert!(is_special_workspace("special:magic"));
+        assert!(!is_special_workspace("special-projects"));
+        assert!(SYSTEM_CLASSES.contains(&"hyprpolkitagent"));
+        assert!(SYSTEM_CLASSES.contains(&"polkit-gnome-authentication-agent-1"));
+        assert!(SYSTEM_CLASSES.contains(&"xdg-desktop-portal-kde"));
+        assert!(umbriel::UMBRIEL_SYSTEM_CLASSES.contains(&"dev.noctalia.UmbrielShortcuts"));
+        assert!(umbriel::UMBRIEL_SYSTEM_CLASSES.contains(&"org.gnupg.pinentry-qt"));
+        assert!(umbriel::UMBRIEL_SYSTEM_CLASSES.contains(&"pinentry-qt"));
+        assert!(umbriel::UMBRIEL_SYSTEM_CLASSES.contains(&"gcr-prompter"));
+        assert!(umbriel::UMBRIEL_SYSTEM_CLASSES.contains(&"xdg-desktop-portal-kde"));
+    }
+
+    #[test]
+    fn apply_umbriel_event_skips_unchanged_windows() {
+        let mut tracker = Tracker::with_compositor(Config::default(), Compositor::Umbriel);
+        let ev = r#"{"event":"windows","data":[{"id":"w1","app_id":"kitty","workspace":"ws-1","pid":123}]}"#;
+        let ev_reordered = r#"{"event":"windows","data":[{"pid":123,"workspace":"ws-1","app_id":"kitty","id":"w1","title":"changed"}]}"#;
+        let ev_moved = r#"{"event":"windows","data":[{"id":"w1","app_id":"kitty","workspace":"ws-2","pid":123}]}"#;
+        assert_eq!(tracker.apply_umbriel_event(ev), Ok(true));
+        assert_eq!(tracker.apply_umbriel_event(ev_reordered), Ok(false));
+        assert_eq!(tracker.apply_umbriel_event(ev_moved), Ok(true));
+    }
+
+    #[test]
+    fn umbriel_workspaces_named_and_restore_toml_rules() {
+        let ws = r#"[
+            {"id":"a","index":1,"name":"code","named":true},
+            {"id":"b","index":2,"name":"two","named":false},
+            {"id":"c","index":3,"name":"","named":true},
+            {"id":"d","index":4,"name":"four"}
+        ]"#;
+        assert_eq!(
+            umbriel::parse_workspaces_json(ws),
+            Ok(vec![
+                ("a".to_string(), "code".to_string()),
+                ("b".to_string(), "2".to_string()),
+                ("c".to_string(), "3".to_string()),
+                ("d".to_string(), "4".to_string()),
+            ])
+        );
+
+        let entries = vec![
+            Entry {
+                workspace: "work".to_string(),
+                cmd: "kitty".to_string(),
+                class: "kitty".to_string(),
+            },
+            Entry {
+                workspace: "special:magic".to_string(),
+                cmd: "zen".to_string(),
+                class: "zen".to_string(),
+            },
+            Entry {
+                workspace: "2".to_string(),
+                cmd: "steam".to_string(),
+                class: "steam_app_12345".to_string(),
+            },
+        ];
+        assert_restore_toml(
+            &entries,
+            "[[window_rule]]\n\
+             match.at_startup = true\n\
+             match.app_id = \"^kitty$\"\n\
+             default_workspace = \"work\"\n\n\
+             [[window_rule]]\n\
+             match.at_startup = true\n\
+             match.app_id = \"^zen$\"\n\
+             default_workspace = 1\n",
+        );
+    }
+
+    #[test]
+    fn first_shell_token_and_restore_command_rescue() {
+        assert_eq!(
+            first_shell_token("/usr/bin/steam -cef-disable-gpu -pipewire"),
+            Some("/usr/bin/steam".to_string())
+        );
+        assert_eq!(
+            first_shell_token("'/opt/My App/run' --flag"),
+            Some("/opt/My App/run".to_string())
+        );
+        assert_eq!(
+            first_shell_token("'/opt/it'\\''s/run' arg"),
+            Some("/opt/it's/run".to_string())
+        );
+        assert_eq!(first_shell_token("   "), None);
+        assert_eq!(first_shell_token("'unclosed"), None);
+
+        let dir = scratch_dir("restore-rescue");
+        let apps = dir.join("apps");
+        assert!(fs::create_dir_all(&apps).is_ok());
+        assert!(
+            fs::write(
+                apps.join("com.example.App.desktop"),
+                "[Desktop Entry]\nType=Application\nExec=/bin/rescued --run\n"
+            )
+            .is_ok()
+        );
+        let dirs = [apps];
+        let probe = |prog: &str| prog == "/bin/rescued";
+        let entry = Entry {
+            workspace: "1".to_string(),
+            cmd: "/bin/missing --old".to_string(),
+            class: "com.example.App".to_string(),
+        };
+        assert_eq!(
+            resolve_restore_command(&entry, &dirs, &probe),
+            Some("/bin/rescued --run".to_string())
+        );
+        let unrescuable = Entry {
+            workspace: "1".to_string(),
+            cmd: "/bin/missing".to_string(),
+            class: "no.such.App".to_string(),
+        };
+        assert_eq!(resolve_restore_command(&unrescuable, &dirs, &probe), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Isolated directory under the session temp root.

@@ -21,9 +21,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use hypr_session_track::{
-    BootSettleGuard, Compositor, Config, Entry, Tracker, default_config_path,
-    default_out_path_for, default_umbriel_restore_path, detect_compositor, parse_compositor_arg,
-    read_saved_entry_count, render_json, umbriel, write_atomic, write_session,
+    BootSettleGuard, Compositor, Config, Entry, Tracker, default_config_path, default_out_path_for,
+    default_umbriel_restore_path, desktop_dirs, detect_compositor, launchable,
+    parse_compositor_arg, read_saved_entry_count, render_json, resolve_restore_command, umbriel,
+    write_atomic, write_session,
 };
 
 macro_rules! log {
@@ -216,19 +217,55 @@ fn init_boot_guard(out: &Path, settle_window: Duration) -> BootSettleGuard {
     BootSettleGuard::new(pre_boot_len, settle_window)
 }
 
-fn flush_if_settled(
-    tracker: &mut Tracker,
-    out: &Path,
+struct WatchState<'a> {
+    tracker: &'a mut Tracker,
+    out: &'a Path,
     dry_run: bool,
-    last_written: &mut Option<Vec<Entry>>,
-    guard: &mut BootSettleGuard,
-    pending_flush: &mut bool,
-) {
-    if *pending_flush {
-        let entries_len = tracker.entries().len();
-        if guard.allow_write(entries_len, Instant::now()) {
-            commit(tracker, out, dry_run, last_written, guard);
-            *pending_flush = false;
+    last_written: Option<Vec<Entry>>,
+    guard: BootSettleGuard,
+    pending_flush: bool,
+}
+
+impl<'a> WatchState<'a> {
+    fn new(
+        tracker: &'a mut Tracker,
+        out: &'a Path,
+        dry_run: bool,
+        settle_window: Duration,
+    ) -> Self {
+        Self {
+            tracker,
+            out,
+            dry_run,
+            last_written: None,
+            guard: init_boot_guard(out, settle_window),
+            pending_flush: false,
+        }
+    }
+
+    fn commit_now(&mut self) {
+        self.pending_flush = !commit(
+            self.tracker,
+            self.out,
+            self.dry_run,
+            &mut self.last_written,
+            &mut self.guard,
+        );
+    }
+
+    fn flush_if_settled(&mut self) {
+        if self.pending_flush {
+            let entries_len = self.tracker.entries().len();
+            if self.guard.allow_write(entries_len, Instant::now()) {
+                commit(
+                    self.tracker,
+                    self.out,
+                    self.dry_run,
+                    &mut self.last_written,
+                    &mut self.guard,
+                );
+                self.pending_flush = false;
+            }
         }
     }
 }
@@ -248,10 +285,8 @@ fn watch_hyprland(
 
     let mut buffer = [0u8; 8192];
     let mut pending: Vec<u8> = Vec::new();
-    let mut last_written: Option<Vec<Entry>> = None;
-    let mut guard = init_boot_guard(out, settle_window);
-    let mut pending_flush = false;
-    let mut timeout_active = !guard.is_settled();
+    let mut state = WatchState::new(tracker, out, dry_run, settle_window);
+    let mut timeout_active = !state.guard.is_settled();
     if timeout_active && let Err(err) = stream.set_read_timeout(Some(Duration::from_secs(2))) {
         log!("cannot set read timeout: {err}");
         timeout_active = false;
@@ -265,10 +300,9 @@ fn watch_hyprland(
                 while let Some(position) = pending.iter().position(|byte| *byte == b'\n') {
                     let raw: Vec<u8> = pending.drain(..=position).collect();
                     let line = String::from_utf8_lossy(&raw[..raw.len().saturating_sub(1)]);
-                    if tracker.apply_event(&line) {
-                        pending_flush =
-                            !commit(tracker, out, dry_run, &mut last_written, &mut guard);
-                        if timeout_active && guard.is_settled() {
+                    if state.tracker.apply_event(&line) {
+                        state.commit_now();
+                        if timeout_active && state.guard.is_settled() {
                             if let Err(err) = stream.set_read_timeout(None) {
                                 log!("cannot clear read timeout: {err}");
                             }
@@ -283,8 +317,10 @@ fn watch_hyprland(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                flush_if_settled(tracker, out, dry_run, &mut last_written, &mut guard, &mut pending_flush);
-                if timeout_active && (guard.is_settled() || guard.allow_write(0, Instant::now())) {
+                state.flush_if_settled();
+                if timeout_active
+                    && (state.guard.is_settled() || state.guard.allow_write(0, Instant::now()))
+                {
                     if let Err(err) = stream.set_read_timeout(None) {
                         log!("cannot clear read timeout: {err}");
                     }
@@ -332,12 +368,10 @@ fn watch_umbriel(
         }
     });
 
-    let mut last_written: Option<Vec<Entry>> = None;
-    let mut guard = init_boot_guard(out, settle_window);
-    let mut pending_flush = false;
+    let mut state = WatchState::new(tracker, out, dry_run, settle_window);
 
     loop {
-        let msg = if guard.is_settled() {
+        let msg = if state.guard.is_settled() {
             match rx.recv() {
                 Ok(item) => Some(item),
                 Err(_) => break,
@@ -351,20 +385,19 @@ fn watch_umbriel(
         };
 
         match msg {
-            Some(Ok(line)) => match tracker.apply_umbriel_event(&line) {
-                Ok(true) => {
-                    pending_flush = !commit(tracker, out, dry_run, &mut last_written, &mut guard);
-                }
+            Some(Ok(line)) => match state.tracker.apply_umbriel_event(&line) {
+                Ok(true) => state.commit_now(),
                 Ok(false) => {}
                 Err(err) => log!("ignoring malformed subscribe line: {err}"),
             },
             Some(Err(err)) => {
+                let _ = child.kill();
                 let _ = child.wait();
                 return Err(err);
             }
             None => {
-                flush_if_settled(tracker, out, dry_run, &mut last_written, &mut guard, &mut pending_flush);
-                let _ = guard.allow_write(0, Instant::now());
+                state.flush_if_settled();
+                let _ = state.guard.allow_write(0, Instant::now());
             }
         }
     }
@@ -408,12 +441,14 @@ fn commit(
         return true;
     }
     if !guard.allow_write(entries.len(), Instant::now()) {
-        log!(
-            "boot settle guard: refusing to shrink {} -> {} entries during settle window; keeping {}",
-            guard.pre_boot_len(),
-            entries.len(),
-            out.display()
-        );
+        if guard.should_log_refusal(entries.len()) {
+            log!(
+                "boot settle guard: refusing to shrink {} -> {} entries during settle window; keeping {}",
+                guard.pre_boot_len(),
+                entries.len(),
+                out.display()
+            );
+        }
         return false;
     }
     if last.as_deref() == Some(entries.as_slice()) {
@@ -445,8 +480,19 @@ fn commit(
     true
 }
 
+fn clear_restore_rules(restore_path: &Path, dry_run: bool) -> Result<(), String> {
+    if dry_run {
+        log!("dry-run: would clear {}", restore_path.display());
+        return Ok(());
+    }
+    write_atomic(restore_path, "", false)
+        .map_err(|err| format!("cannot clear {}: {err}", restore_path.display()))
+}
+
 fn restore_umbriel(session_path: &Path, dry_run: bool) -> Result<(), String> {
+    let restore_path = default_umbriel_restore_path()?;
     if !session_path.exists() {
+        clear_restore_rules(&restore_path, dry_run)?;
         log!(
             "no saved session at {}; nothing to restore",
             session_path.display()
@@ -458,6 +504,7 @@ fn restore_umbriel(session_path: &Path, dry_run: bool) -> Result<(), String> {
     let entries = umbriel::parse_saved_session(&content)
         .map_err(|err| format!("invalid {}: {err}", session_path.display()))?;
     if entries.is_empty() {
+        clear_restore_rules(&restore_path, dry_run)?;
         log!(
             "saved session {} is empty; nothing to restore",
             session_path.display()
@@ -465,8 +512,8 @@ fn restore_umbriel(session_path: &Path, dry_run: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    let restore_path = default_umbriel_restore_path()?;
     let toml = umbriel::generate_session_restore_toml(&entries);
+    let dirs = desktop_dirs();
 
     if dry_run {
         log!(
@@ -475,7 +522,14 @@ fn restore_umbriel(session_path: &Path, dry_run: bool) -> Result<(), String> {
             toml.len()
         );
         for entry in &entries {
-            log!("dry-run: would run `umbriel msg spawn {}`", entry.cmd);
+            match resolve_restore_command(entry, &dirs, &launchable) {
+                Some(cmd) => log!("dry-run: would run `umbriel msg spawn {}`", cmd),
+                None => log!(
+                    "dry-run: would skip unlaunchable `{}` (class {})",
+                    entry.cmd,
+                    entry.class
+                ),
+            }
         }
         return Ok(());
     }
@@ -515,7 +569,9 @@ fn restore_umbriel(session_path: &Path, dry_run: bool) -> Result<(), String> {
         if let Err(err) = write_atomic(&restore_path, "", false) {
             log!("failed to clear {}: {err}", restore_path.display());
         }
-        return Err("umbriel config validation failed for generated session-restore.toml".to_string());
+        return Err(
+            "umbriel config validation failed for generated session-restore.toml".to_string(),
+        );
     }
 
     let reload = Command::new("umbriel")
@@ -532,28 +588,41 @@ fn restore_umbriel(session_path: &Path, dry_run: bool) -> Result<(), String> {
     }
 
     for entry in &entries {
+        let Some(cmd) = resolve_restore_command(entry, &dirs, &launchable) else {
+            log!(
+                "warning: skipping unlaunchable `{}` (class {}, workspace {})",
+                entry.cmd,
+                entry.class,
+                entry.workspace
+            );
+            continue;
+        };
+        if cmd != entry.cmd {
+            log!(
+                "rescued `{}` -> `{}` via desktop entry (class {})",
+                entry.cmd,
+                cmd,
+                entry.class
+            );
+        }
         match Command::new("umbriel")
-            .args(["msg", "spawn", &entry.cmd])
+            .args(["msg", "spawn", &cmd])
             .output()
         {
             Ok(out) if out.status.success() => {
-                log!(
-                    "spawned `{}` (workspace {})",
-                    entry.cmd,
-                    entry.workspace
-                );
+                log!("spawned `{}` (workspace {})", cmd, entry.workspace);
             }
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 log!(
                     "failed to spawn `{}` ({}): {}",
-                    entry.cmd,
+                    cmd,
                     out.status,
                     stderr.trim()
                 );
             }
             Err(err) => {
-                log!("cannot run `umbriel msg spawn {}`: {err}", entry.cmd);
+                log!("cannot run `umbriel msg spawn {}`: {err}", cmd);
             }
         }
     }
@@ -621,7 +690,9 @@ fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String
             "--dry-run" => options.dry_run = true,
             "-h" | "--help" => options.help = true,
             "--compositor" => {
-                let raw = args.next().ok_or("--compositor requires auto|hyprland|umbriel")?;
+                let raw = args
+                    .next()
+                    .ok_or("--compositor requires auto|hyprland|umbriel")?;
                 options.compositor = parse_compositor_arg(&raw)?;
             }
             "--socket" => {
