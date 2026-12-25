@@ -12,15 +12,18 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use hypr_session_track::{
-    BootSettleGuard, Config, Entry, Tracker, default_config_path, default_out_path,
-    read_saved_entry_count, render_json, write_session,
+    BootSettleGuard, Compositor, Config, Entry, Tracker, default_config_path,
+    default_out_path_for, default_umbriel_restore_path, detect_compositor, parse_compositor_arg,
+    read_saved_entry_count, render_json, umbriel, write_atomic, write_session,
 };
 
 macro_rules! log {
@@ -33,8 +36,10 @@ macro_rules! log {
 struct Options {
     once: bool,
     write: bool,
+    restore: bool,
     dry_run: bool,
     help: bool,
+    compositor: Option<Compositor>,
     socket: Option<PathBuf>,
     out: Option<PathBuf>,
     config: Option<PathBuf>,
@@ -63,19 +68,31 @@ fn run() -> Result<(), String> {
         config.boot_settle_secs = secs;
     }
 
+    let compositor = options.compositor.unwrap_or_else(detect_compositor);
     let out = match &options.out {
         Some(path) => path.clone(),
-        None => default_out()?,
+        None => default_out_path_for(compositor)?,
     };
+
+    if options.restore {
+        return match compositor {
+            Compositor::Umbriel => restore_umbriel(&out, options.dry_run),
+            Compositor::Hyprland => Err(
+                "--restore is only supported for --compositor umbriel (Hyprland uses lua/session-restore.lua)".to_string(),
+            ),
+        };
+    }
+
     log!(
-        "starting (out={}, dry_run={}, settle_secs={})",
+        "starting (compositor={}, out={}, dry_run={}, settle_secs={})",
+        compositor.as_str(),
         out.display(),
         options.dry_run,
         config.boot_settle_secs
     );
 
     let settle_window = config.boot_settle_window();
-    let mut tracker = Tracker::with_config(config);
+    let mut tracker = Tracker::with_compositor(config, compositor);
     seed(&mut tracker);
 
     if options.once {
@@ -95,12 +112,17 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let socket = resolve_socket(options.socket.as_deref())?;
-    if !socket.exists() {
-        return Err(format!("event socket not found: {}", socket.display()));
+    match compositor {
+        Compositor::Hyprland => {
+            let socket = resolve_socket(options.socket.as_deref())?;
+            if !socket.exists() {
+                return Err(format!("event socket not found: {}", socket.display()));
+            }
+            log!("using event socket {}", socket.display());
+            watch_hyprland(&socket, &mut tracker, &out, options.dry_run, settle_window)
+        }
+        Compositor::Umbriel => watch_umbriel(&mut tracker, &out, options.dry_run, settle_window),
     }
-    log!("using event socket {}", socket.display());
-    watch(&socket, &mut tracker, &out, options.dry_run, settle_window)
 }
 
 fn load_config(explicit: Option<&Path>) -> Result<Config, String> {
@@ -118,17 +140,24 @@ fn load_config(explicit: Option<&Path>) -> Result<Config, String> {
     Ok(Config::default())
 }
 
-/// Loads the workspace map and the current windows from `hyprctl` TEXT output.
+/// Loads the workspace map and the current windows from the active compositor.
 /// A failure is not fatal: the event stream will refill the state.
 fn seed(tracker: &mut Tracker) {
-    match hyprctl(&["workspaces"]) {
+    match tracker.compositor() {
+        Compositor::Hyprland => seed_hyprland(tracker),
+        Compositor::Umbriel => seed_umbriel(tracker),
+    }
+}
+
+fn seed_hyprland(tracker: &mut Tracker) {
+    match run_cli("hyprctl", &["workspaces"]) {
         Some(text) => log!(
             "seeded {} workspace address(es) from `hyprctl workspaces`",
             tracker.seed_workspaces_from_hyprctl(&text)
         ),
         None => log!("no workspace map from `hyprctl workspaces`; resolving addresses as names"),
     }
-    match hyprctl(&["clients"]) {
+    match run_cli("hyprctl", &["clients"]) {
         Some(text) => log!(
             "seeded {} window(s) from `hyprctl clients`",
             tracker.seed_from_hyprctl(&text)
@@ -137,15 +166,30 @@ fn seed(tracker: &mut Tracker) {
     }
 }
 
-/// Runs `hyprctl <args>` and returns stdout on success.
-fn hyprctl(args: &[&str]) -> Option<String> {
-    match Command::new("hyprctl").args(args).output() {
+fn seed_umbriel(tracker: &mut Tracker) {
+    if let Some(json) = run_cli("umbriel", &["workspaces", "--json"]) {
+        match tracker.seed_umbriel_workspaces(&json) {
+            Ok(count) => log!("seeded {count} workspace(s) from `umbriel workspaces --json`"),
+            Err(err) => log!("failed to parse `umbriel workspaces --json`: {err}"),
+        }
+    }
+    if let Some(json) = run_cli("umbriel", &["windows", "--json"]) {
+        match tracker.seed_umbriel_windows(&json) {
+            Ok(count) => log!("seeded {count} window(s) from `umbriel windows --json`"),
+            Err(err) => log!("failed to parse `umbriel windows --json`: {err}"),
+        }
+    }
+}
+
+/// Runs `<program> <args>` and returns stdout on success.
+fn run_cli(program: &str, args: &[&str]) -> Option<String> {
+    match Command::new(program).args(args).output() {
         Ok(output) if output.status.success() => {
             Some(String::from_utf8_lossy(&output.stdout).into_owned())
         }
         Ok(output) => {
             log!(
-                "`hyprctl {}` exited with {}; continuing",
+                "`{program} {}` exited with {}; continuing",
                 args.join(" "),
                 output.status
             );
@@ -153,7 +197,7 @@ fn hyprctl(args: &[&str]) -> Option<String> {
         }
         Err(err) => {
             log!(
-                "cannot run `hyprctl {}` ({err}); continuing",
+                "cannot run `{program} {}` ({err}); continuing",
                 args.join(" ")
             );
             None
@@ -161,9 +205,37 @@ fn hyprctl(args: &[&str]) -> Option<String> {
     }
 }
 
-/// Follows the event socket until it closes. Every accepted change is written
-/// immediately: there is no timer, so the file can never be behind reality.
-fn watch(
+fn init_boot_guard(out: &Path, settle_window: Duration) -> BootSettleGuard {
+    let pre_boot_len = read_saved_entry_count(out);
+    if pre_boot_len > 0 && !settle_window.is_zero() {
+        log!(
+            "boot settle guard active: existing session has {pre_boot_len} entries (window {}s)",
+            settle_window.as_secs()
+        );
+    }
+    BootSettleGuard::new(pre_boot_len, settle_window)
+}
+
+fn flush_if_settled(
+    tracker: &mut Tracker,
+    out: &Path,
+    dry_run: bool,
+    last_written: &mut Option<Vec<Entry>>,
+    guard: &mut BootSettleGuard,
+    pending_flush: &mut bool,
+) {
+    if *pending_flush {
+        let entries_len = tracker.entries().len();
+        if guard.allow_write(entries_len, Instant::now()) {
+            commit(tracker, out, dry_run, last_written, guard);
+            *pending_flush = false;
+        }
+    }
+}
+
+/// Follows the Hyprland event socket until it closes. Every accepted change is
+/// written immediately: there is no timer, so the file can never be behind reality.
+fn watch_hyprland(
     socket: &Path,
     tracker: &mut Tracker,
     out: &Path,
@@ -176,17 +248,8 @@ fn watch(
 
     let mut buffer = [0u8; 8192];
     let mut pending: Vec<u8> = Vec::new();
-    // The set currently on disk, so a no-op event does not rewrite the file.
-    // Startup seeds without writing: the seed may be the pre-restore moment.
     let mut last_written: Option<Vec<Entry>> = None;
-    let pre_boot_len = read_saved_entry_count(out);
-    if pre_boot_len > 0 && !settle_window.is_zero() {
-        log!(
-            "boot settle guard active: existing session has {pre_boot_len} entries (window {}s)",
-            settle_window.as_secs()
-        );
-    }
-    let mut guard = BootSettleGuard::new(pre_boot_len, settle_window);
+    let mut guard = init_boot_guard(out, settle_window);
     let mut pending_flush = false;
     let mut timeout_active = !guard.is_settled();
     if timeout_active && let Err(err) = stream.set_read_timeout(Some(Duration::from_secs(2))) {
@@ -220,13 +283,7 @@ fn watch(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                if pending_flush {
-                    let entries_len = tracker.entries().len();
-                    if guard.allow_write(entries_len, Instant::now()) {
-                        commit(tracker, out, dry_run, &mut last_written, &mut guard);
-                        pending_flush = false;
-                    }
-                }
+                flush_if_settled(tracker, out, dry_run, &mut last_written, &mut guard, &mut pending_flush);
                 if timeout_active && (guard.is_settled() || guard.allow_write(0, Instant::now())) {
                     if let Err(err) = stream.set_read_timeout(None) {
                         log!("cannot clear read timeout: {err}");
@@ -237,6 +294,85 @@ fn watch(
             Err(err) => return Err(format!("read error on {}: {err}", socket.display())),
         }
     }
+}
+
+/// Follows `umbriel subscribe windows,workspaces` NDJSON stream until it closes.
+fn watch_umbriel(
+    tracker: &mut Tracker,
+    out: &Path,
+    dry_run: bool,
+    settle_window: Duration,
+) -> Result<(), String> {
+    let mut child = Command::new("umbriel")
+        .args(["subscribe", "windows,workspaces"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("cannot spawn `umbriel subscribe windows,workspaces`: {err}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "umbriel subscribe stdout was not piped".to_string())?;
+    log!("connected to `umbriel subscribe windows,workspaces`");
+
+    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(text) => {
+                    if tx.send(Ok(text)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(format!("read error from umbriel subscribe: {err}")));
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut last_written: Option<Vec<Entry>> = None;
+    let mut guard = init_boot_guard(out, settle_window);
+    let mut pending_flush = false;
+
+    loop {
+        let msg = if guard.is_settled() {
+            match rx.recv() {
+                Ok(item) => Some(item),
+                Err(_) => break,
+            }
+        } else {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(item) => Some(item),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
+
+        match msg {
+            Some(Ok(line)) => match tracker.apply_umbriel_event(&line) {
+                Ok(true) => {
+                    pending_flush = !commit(tracker, out, dry_run, &mut last_written, &mut guard);
+                }
+                Ok(false) => {}
+                Err(err) => log!("ignoring malformed subscribe line: {err}"),
+            },
+            Some(Err(err)) => {
+                let _ = child.wait();
+                return Err(err);
+            }
+            None => {
+                flush_if_settled(tracker, out, dry_run, &mut last_written, &mut guard, &mut pending_flush);
+                let _ = guard.allow_write(0, Instant::now());
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|err| format!("wait failed on umbriel subscribe: {err}"))?;
+    Err(format!("`umbriel subscribe` exited with {status}"))
 }
 
 /// Writes the current set when it differs from the last written one.
@@ -252,8 +388,9 @@ fn commit(
 ) -> bool {
     // `openwindow` carries no PID: fill the gaps so the command chain can read
     // /proc. Membership still comes from the events, never from this read.
-    if tracker.missing_pids()
-        && let Some(text) = hyprctl(&["clients"])
+    if tracker.compositor() == Compositor::Hyprland
+        && tracker.missing_pids()
+        && let Some(text) = run_cli("hyprctl", &["clients"])
     {
         let filled = tracker.merge_pids(&text);
         if filled > 0 {
@@ -308,8 +445,119 @@ fn commit(
     true
 }
 
-fn default_out() -> Result<PathBuf, String> {
-    default_out_path()
+fn restore_umbriel(session_path: &Path, dry_run: bool) -> Result<(), String> {
+    if !session_path.exists() {
+        log!(
+            "no saved session at {}; nothing to restore",
+            session_path.display()
+        );
+        return Ok(());
+    }
+    let content = fs::read_to_string(session_path)
+        .map_err(|err| format!("cannot read {}: {err}", session_path.display()))?;
+    let entries = umbriel::parse_saved_session(&content)
+        .map_err(|err| format!("invalid {}: {err}", session_path.display()))?;
+    if entries.is_empty() {
+        log!(
+            "saved session {} is empty; nothing to restore",
+            session_path.display()
+        );
+        return Ok(());
+    }
+
+    let restore_path = default_umbriel_restore_path()?;
+    let toml = umbriel::generate_session_restore_toml(&entries);
+
+    if dry_run {
+        log!(
+            "dry-run: would write {} ({} bytes) and reload Umbriel config",
+            restore_path.display(),
+            toml.len()
+        );
+        for entry in &entries {
+            log!("dry-run: would run `umbriel msg spawn {}`", entry.cmd);
+        }
+        return Ok(());
+    }
+
+    write_atomic(&restore_path, &toml, false)
+        .map_err(|err| format!("cannot write {}: {err}", restore_path.display()))?;
+    log!(
+        "wrote {} rule(s) to {}",
+        entries.len(),
+        restore_path.display()
+    );
+
+    let validate = Command::new("umbriel")
+        .args(["config", "validate"])
+        .output();
+    let valid = match validate {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            log!(
+                "`umbriel config validate` failed ({}): {}; clearing {}",
+                out.status,
+                stderr.trim(),
+                restore_path.display()
+            );
+            false
+        }
+        Err(err) => {
+            log!(
+                "cannot run `umbriel config validate` ({err}); clearing {}",
+                restore_path.display()
+            );
+            false
+        }
+    };
+    if !valid {
+        if let Err(err) = write_atomic(&restore_path, "", false) {
+            log!("failed to clear {}: {err}", restore_path.display());
+        }
+        return Err("umbriel config validation failed for generated session-restore.toml".to_string());
+    }
+
+    let reload = Command::new("umbriel")
+        .args(["msg", "config-reload"])
+        .output()
+        .map_err(|err| format!("cannot run `umbriel msg config-reload`: {err}"))?;
+    if !reload.status.success() {
+        let stderr = String::from_utf8_lossy(&reload.stderr);
+        return Err(format!(
+            "`umbriel msg config-reload` failed ({}): {}",
+            reload.status,
+            stderr.trim()
+        ));
+    }
+
+    for entry in &entries {
+        match Command::new("umbriel")
+            .args(["msg", "spawn", &entry.cmd])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                log!(
+                    "spawned `{}` (workspace {})",
+                    entry.cmd,
+                    entry.workspace
+                );
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                log!(
+                    "failed to spawn `{}` ({}): {}",
+                    entry.cmd,
+                    out.status,
+                    stderr.trim()
+                );
+            }
+            Err(err) => {
+                log!("cannot run `umbriel msg spawn {}`: {err}", entry.cmd);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolves the event socket: explicit flag, then `$HYPRLAND_INSTANCE_SIGNATURE`
@@ -369,8 +617,13 @@ fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String
         match arg.as_str() {
             "--once" => options.once = true,
             "--write" => options.write = true,
+            "--restore" => options.restore = true,
             "--dry-run" => options.dry_run = true,
             "-h" | "--help" => options.help = true,
+            "--compositor" => {
+                let raw = args.next().ok_or("--compositor requires auto|hyprland|umbriel")?;
+                options.compositor = parse_compositor_arg(&raw)?;
+            }
             "--socket" => {
                 options.socket = Some(PathBuf::from(
                     args.next().ok_or("--socket requires a path")?,
@@ -399,15 +652,17 @@ fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String
 
 fn print_usage() {
     println!(
-        "hypr-session-track — event-sourced Hyprland session tracker\n\
+        "hypr-session-track — event-sourced Hyprland & Umbriel session tracker\n\
          \n\
          Usage: hypr-session-track [OPTIONS]\n\
          \n\
+         \x20 --compositor C    auto, hyprland, or umbriel (default: auto)\n\
          \x20 --once            print the JSON that would be written, then exit\n\
          \x20 --write           write the current session now (repairs a stale file), then exit\n\
-         \x20 --dry-run         log the write instead of performing it\n\
-         \x20 --socket PATH     use this event socket (default: $XDG_RUNTIME_DIR/hypr/<sig>/.socket2.sock)\n\
-         \x20 --out PATH        write here (default: $XDG_CONFIG_HOME/hypr/saved-session.json)\n\
+         \x20 --restore         restore saved session (Umbriel: session-restore.toml + spawn)\n\
+         \x20 --dry-run         log actions instead of performing them\n\
+         \x20 --socket PATH     use this Hyprland event socket\n\
+         \x20 --out PATH        session JSON path (default: $XDG_CONFIG_HOME/<comp>/saved-session.json)\n\
          \x20 --config PATH     load config file (default: $XDG_CONFIG_HOME/hypr-session-track/config.conf)\n\
          \x20 --settle-secs N   override boot_settle_secs (default: 30)\n\
          \x20 -h, --help        show this help\n"

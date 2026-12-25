@@ -2,12 +2,16 @@
 name = "hypr-session-track"
 version = "0.1.0"
 edition = "2024"
-description = "Event-sourced Hyprland session tracker (Rust std-only) and Lua workspace-aware restorer"
+description = "Event-sourced Hyprland & Umbriel session tracker (Rust std-only) and workspace-aware restorer"
 license = "GPL-3.0-only"
 repository = "https://github.com/ceduardorodrig/HYPR-SESSION-TRACK"
 readme = "README.md"
-keywords = ["hyprland", "session", "wayland", "lua", "systemd"]
+keywords = ["hyprland", "umbriel", "session", "wayland", "lua", "systemd"]
 categories = ["command-line-utilities"]
+
+[[bin]]
+name = "session-track"
+path = "src/main.rs"
 
 [dependencies]
 # None. std only: zero external crates.

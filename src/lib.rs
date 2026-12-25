@@ -33,6 +33,60 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub mod json;
+pub mod umbriel;
+
+/// Supported Wayland compositors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Compositor {
+    #[default]
+    Hyprland,
+    Umbriel,
+}
+
+impl Compositor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hyprland => "hyprland",
+            Self::Umbriel => "umbriel",
+        }
+    }
+}
+
+/// Parses `--compositor <auto|hyprland|umbriel>`. Returns `None` for `"auto"`.
+pub fn parse_compositor_arg(raw: &str) -> Result<Option<Compositor>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(None),
+        "hyprland" => Ok(Some(Compositor::Hyprland)),
+        "umbriel" => Ok(Some(Compositor::Umbriel)),
+        other => Err(format!(
+            "invalid --compositor {other:?}: expected auto, hyprland, or umbriel"
+        )),
+    }
+}
+
+/// Auto-detects the compositor from explicit env values (test seam).
+/// Priority: `UMBRIEL_SOCKET` -> Umbriel, `HYPRLAND_INSTANCE_SIGNATURE` -> Hyprland.
+pub fn detect_compositor_from(
+    umbriel_socket: Option<&str>,
+    hyprland_sig: Option<&str>,
+) -> Compositor {
+    if umbriel_socket.is_some_and(|v| !v.trim().is_empty()) {
+        return Compositor::Umbriel;
+    }
+    if hyprland_sig.is_some_and(|v| !v.trim().is_empty()) {
+        return Compositor::Hyprland;
+    }
+    Compositor::Hyprland
+}
+
+/// Auto-detects the running compositor from environment variables.
+pub fn detect_compositor() -> Compositor {
+    let umbriel = env::var("UMBRIEL_SOCKET").ok();
+    let hyprland = env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+    detect_compositor_from(umbriel.as_deref(), hyprland.as_deref())
+}
+
 /// Default boot-time settle window in seconds.
 pub const DEFAULT_BOOT_SETTLE_SECS: u64 = 30;
 
@@ -256,6 +310,25 @@ pub fn default_out_path() -> Result<PathBuf, String> {
     let xdg = env::var("XDG_CONFIG_HOME").ok();
     let home = env::var("HOME").ok();
     default_out_path_from(xdg.as_deref(), home.as_deref())
+}
+
+/// Default session output path for the given compositor.
+pub fn default_out_path_for(compositor: Compositor) -> Result<PathBuf, String> {
+    let xdg = env::var("XDG_CONFIG_HOME").ok();
+    let home = env::var("HOME").ok();
+    match compositor {
+        Compositor::Hyprland => default_out_path_from(xdg.as_deref(), home.as_deref()),
+        Compositor::Umbriel => {
+            umbriel::default_umbriel_out_path_from(xdg.as_deref(), home.as_deref())
+        }
+    }
+}
+
+/// Default Umbriel restore rules path: `$XDG_CONFIG_HOME/umbriel/session-restore.toml`.
+pub fn default_umbriel_restore_path() -> Result<PathBuf, String> {
+    let xdg = env::var("XDG_CONFIG_HOME").ok();
+    let home = env::var("HOME").ok();
+    umbriel::default_umbriel_restore_path_from(xdg.as_deref(), home.as_deref())
 }
 
 /// One live window: its class, the workspace holding it and the PID used as a
@@ -755,6 +828,7 @@ pub struct Tracker {
     windows: BTreeMap<String, WindowState>,
     workspaces: BTreeMap<String, String>,
     config: Config,
+    compositor: Compositor,
 }
 
 impl Tracker {
@@ -763,15 +837,39 @@ impl Tracker {
     }
 
     pub fn with_config(config: Config) -> Self {
+        Self::with_compositor(config, Compositor::Hyprland)
+    }
+
+    pub fn with_compositor(config: Config, compositor: Compositor) -> Self {
         Self {
             windows: BTreeMap::new(),
             workspaces: BTreeMap::new(),
             config,
+            compositor,
         }
     }
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn compositor(&self) -> Compositor {
+        self.compositor
+    }
+
+    /// True when `class` belongs to the active compositor's built-in system
+    /// classes or `config.extra_ignore_classes`.
+    pub fn is_ignored_class(&self, class: &str) -> bool {
+        let builtin = match self.compositor {
+            Compositor::Hyprland => SYSTEM_CLASSES,
+            Compositor::Umbriel => umbriel::UMBRIEL_SYSTEM_CLASSES,
+        };
+        builtin.contains(&class)
+            || self
+                .config
+                .extra_ignore_classes
+                .iter()
+                .any(|c| c == class)
     }
 
     /// Number of tracked windows (system classes included).
@@ -1052,6 +1150,59 @@ impl Tracker {
         }
     }
 
+    /// Replaces the workspace map from a full snapshot of `(id, display_name)` pairs.
+    pub fn replace_workspaces(
+        &mut self,
+        pairs: impl IntoIterator<Item = (String, String)>,
+    ) -> usize {
+        self.workspaces.clear();
+        for (address, name) in pairs {
+            self.remember_workspace(&address, &name);
+        }
+        self.workspaces.len()
+    }
+
+    /// Replaces the tracked window set from a full snapshot of `(id, class, workspace, pid)`.
+    pub fn replace_windows(
+        &mut self,
+        windows: impl IntoIterator<Item = umbriel::UmbrielWindow>,
+    ) -> usize {
+        self.windows.clear();
+        for window in windows {
+            self.upsert(&window.id, &window.app_id, &window.workspace, window.pid);
+        }
+        self.windows.len()
+    }
+
+    /// Seeds the workspace map from `umbriel workspaces --json`.
+    pub fn seed_umbriel_workspaces(&mut self, json: &str) -> Result<usize, String> {
+        let pairs = umbriel::parse_workspaces_json(json)?;
+        Ok(self.replace_workspaces(pairs))
+    }
+
+    /// Seeds tracked windows from `umbriel windows --json`.
+    pub fn seed_umbriel_windows(&mut self, json: &str) -> Result<usize, String> {
+        let windows = umbriel::parse_windows_json(json)?;
+        Ok(self.replace_windows(windows))
+    }
+
+    /// Applies one NDJSON line from `umbriel subscribe windows,workspaces`.
+    /// Returns true when the rendered session may have changed.
+    pub fn apply_umbriel_event(&mut self, line: &str) -> Result<bool, String> {
+        match umbriel::parse_subscribe_line(line)? {
+            umbriel::UmbrielEvent::Workspaces(pairs) => {
+                let prev = std::mem::take(&mut self.workspaces);
+                self.replace_workspaces(pairs);
+                Ok(prev != self.workspaces && !self.windows.is_empty())
+            }
+            umbriel::UmbrielEvent::Windows(windows) => {
+                self.replace_windows(windows);
+                Ok(true)
+            }
+            umbriel::UmbrielEvent::Ignore => Ok(false),
+        }
+    }
+
     /// Builds the session entries: ignored classes dropped, one entry per
     /// resolved command, preferring the lowest normal workspace (special
     /// workspaces handled per `config.special_workspace_target`).
@@ -1059,7 +1210,7 @@ impl Tracker {
         // cmd -> (is_special, rank, workspace display name, class)
         let mut best: BTreeMap<String, (bool, i64, String, String)> = BTreeMap::new();
         for window in self.windows.values() {
-            if self.config.is_ignored_class(&window.class) {
+            if self.is_ignored_class(&window.class) {
                 continue;
             }
             let name = self.workspace_name(&window.workspace_address);
@@ -1276,28 +1427,42 @@ pub fn prev_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Writes `json` atomically to `path`, keeping the previous file as `.prev`.
-///
-/// The temp file lives in the same directory (same filesystem) so `rename` is
-/// atomic; a crash mid-write can never leave a truncated session file.
-pub fn write_session(path: &Path, json: &str) -> io::Result<()> {
+/// Writes `content` atomically to `path`, optionally keeping the previous
+/// file as `.prev`. Syncs both the temp file and the parent directory so
+/// forced power-offs cannot lose the rename.
+pub fn write_atomic(path: &Path, content: &str, keep_prev: bool) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let sync_dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     if !dir.as_os_str().is_empty() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     {
         let mut file = fs::File::create(&tmp)?;
-        file.write_all(json.as_bytes())?;
+        file.write_all(content.as_bytes())?;
         file.sync_all()?;
     }
-    if path.exists()
+    if keep_prev
+        && path.exists()
         && let Err(err) = fs::copy(path, prev_path(path))
     {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    fs::rename(&tmp, path)
+    fs::rename(&tmp, path)?;
+    fs::File::open(sync_dir)?.sync_all()
+}
+
+/// Writes `json` atomically to `path`, keeping the previous file as `.prev`.
+///
+/// The temp file lives in the same directory (same filesystem) so `rename` is
+/// atomic; a crash mid-write can never leave a truncated session file.
+pub fn write_session(path: &Path, json: &str) -> io::Result<()> {
+    write_atomic(path, json, true)
 }
 
 #[cfg(test)]
@@ -1966,6 +2131,156 @@ org.example.App = "/usr/local/bin/example --flag"
             Some("/bin/echo wm".to_string())
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn umbriel_seed_and_subscribe_filter_scratchpads_and_system_classes() {
+        let workspaces_json = r#"[
+            {"id": "ws-1", "index": 1, "name": "1"},
+            {"id": "ws-22", "index": 2, "name": "2"}
+        ]"#;
+        let windows_json = r#"[
+            {"id": "w1", "app_id": "kitty", "pid": 0, "scratchpad": "scratch", "workspace": ""},
+            {"id": "w2", "app_id": "dev.noctalia.Noctalia", "pid": 0, "scratchpad": "", "workspace": "ws-1"},
+            {"id": "w3", "app_id": "zen", "pid": 0, "scratchpad": "", "workspace": "ws-1"},
+            {"id": "w4", "app_id": "steam", "pid": 0, "scratchpad": "", "workspace": "ws-22"}
+        ]"#;
+
+        let mut tracker = Tracker::with_compositor(Config::default(), Compositor::Umbriel);
+        assert_eq!(tracker.seed_umbriel_workspaces(workspaces_json), Ok(2));
+        assert_eq!(tracker.seed_umbriel_windows(windows_json), Ok(3));
+
+        let entries = tracker.entries();
+        assert_eq!(
+            entries,
+            vec![
+                Entry {
+                    workspace: "1".to_string(),
+                    cmd: "zen-browser".to_string(),
+                    class: "zen".to_string(),
+                },
+                Entry {
+                    workspace: "2".to_string(),
+                    cmd: "steam".to_string(),
+                    class: "steam".to_string(),
+                },
+            ]
+        );
+
+        let ws_event = r#"{"event":"workspaces","data":[{"id":"ws-1","index":1},{"id":"ws-22","index":4}]}"#;
+        assert_eq!(tracker.apply_umbriel_event(ws_event), Ok(true));
+        assert_eq!(workspace_of(&tracker, "steam"), "4");
+
+        let win_event = r#"{"event":"windows","data":[{"id":"w5","app_id":"kitty","pid":0,"scratchpad":"","workspace":"ws-22"}]}"#;
+        assert_eq!(tracker.apply_umbriel_event(win_event), Ok(true));
+        assert_eq!(
+            tracker.entries(),
+            vec![Entry {
+                workspace: "4".to_string(),
+                cmd: "kitty".to_string(),
+                class: "kitty".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn umbriel_session_restore_toml_escapes_regex_and_validates_workspace_bounds() {
+        let entries = vec![
+            Entry {
+                workspace: "2".to_string(),
+                cmd: "obsidian".to_string(),
+                class: "md.obsidian.Obsidian".to_string(),
+            },
+            Entry {
+                workspace: "99".to_string(),
+                cmd: "kitty".to_string(),
+                class: "kitty".to_string(),
+            },
+            Entry {
+                workspace: "3".to_string(),
+                cmd: "ignored-empty".to_string(),
+                class: "".to_string(),
+            },
+        ];
+
+        let toml = umbriel::generate_session_restore_toml(&entries);
+        assert_eq!(
+            toml,
+            "# Generated by hypr-session-track --restore\n\n\
+             [[window_rule]]\n\
+             match.at_startup = true\n\
+             match.app_id = \"^md\\\\.obsidian\\\\.Obsidian$\"\n\
+             default_workspace = 2\n\n\
+             [[window_rule]]\n\
+             match.at_startup = true\n\
+             match.app_id = \"^kitty$\"\n\
+             default_workspace = 1\n"
+        );
+    }
+
+    #[test]
+    fn umbriel_parse_saved_session_handles_empty_and_entries() {
+        assert_eq!(umbriel::parse_saved_session(""), Ok(Vec::new()));
+        assert_eq!(umbriel::parse_saved_session("[]\n"), Ok(Vec::new()));
+        let sample = render_json(&[Entry {
+            workspace: "2".to_string(),
+            cmd: "zen-browser".to_string(),
+            class: "zen".to_string(),
+        }]);
+        assert_eq!(
+            umbriel::parse_saved_session(&sample),
+            Ok(vec![Entry {
+                workspace: "2".to_string(),
+                cmd: "zen-browser".to_string(),
+                class: "zen".to_string(),
+            }])
+        );
+    }
+
+    #[test]
+    fn write_session_syncs_parent_dir_and_rotates_prev() {
+        let dir = scratch_dir("fsync");
+        let path = dir.join("saved-session.json");
+        assert!(write_session(&path, "[{\"a\":1}]\n").is_ok());
+        assert_eq!(
+            fs::read_to_string(&path).ok().as_deref(),
+            Some("[{\"a\":1}]\n")
+        );
+        assert!(!prev_path(&path).exists());
+
+        assert!(write_session(&path, "[{\"a\":2}]\n").is_ok());
+        assert_eq!(
+            fs::read_to_string(&path).ok().as_deref(),
+            Some("[{\"a\":2}]\n")
+        );
+        assert_eq!(
+            fs::read_to_string(prev_path(&path)).ok().as_deref(),
+            Some("[{\"a\":1}]\n")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compositor_detection_and_arg_parsing() {
+        assert_eq!(
+            detect_compositor_from(Some("/run/user/1000/umbriel.sock"), Some("abc")),
+            Compositor::Umbriel
+        );
+        assert_eq!(
+            detect_compositor_from(None, Some("abc")),
+            Compositor::Hyprland
+        );
+        assert_eq!(detect_compositor_from(Some(""), None), Compositor::Hyprland);
+        assert_eq!(parse_compositor_arg("auto"), Ok(None));
+        assert_eq!(
+            parse_compositor_arg("umbriel"),
+            Ok(Some(Compositor::Umbriel))
+        );
+        assert_eq!(
+            parse_compositor_arg("hyprland"),
+            Ok(Some(Compositor::Hyprland))
+        );
+        assert!(parse_compositor_arg("sway").is_err());
     }
 
     /// Isolated directory under the session temp root.

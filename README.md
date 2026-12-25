@@ -1,15 +1,17 @@
-# hypr-session-track
+# session-track (hypr-session-track)
 
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue?style=flat-square)](LICENSE)
 
-Event-sourced Hyprland session tracker (Rust `std`-only) and workspace-aware Lua restorer.
+Event-sourced Wayland session tracker for **Hyprland** and **Umbriel** (Rust `std`-only) with workspace-aware session restore.
 
-`hypr-session-track` keeps `$XDG_CONFIG_HOME/hypr/saved-session.json` continuously accurate from the Hyprland event socket (`.socket2.sock`), so `lua/session-restore.lua` restores the same apps on the same workspaces after a reboot or crash — without polling timers or unreliable shutdown hooks.
+`session-track` (also installed as the compatibility symlink `hypr-session-track`) keeps `$XDG_CONFIG_HOME/hypr/saved-session.json` (on Hyprland) or `$XDG_CONFIG_HOME/umbriel/saved-session.json` (on Umbriel) continuously accurate from the compositor's event stream, so sessions are restored on the same workspaces after a reboot or crash — without polling timers or unreliable shutdown hooks.
 
 ## Features
 
-- **Zero external crates:** Rust `std`-only, `#![forbid(unsafe_code)]`, atomic writes (temp file + `.prev` backup + rename).
-- **Event-sourced:** seeds from `hyprctl workspaces` and `hyprctl clients`, then tracks `openwindow`, `closewindow`, `movewindow(v2)`, `renameworkspace`, and workspace lifecycle events in real time.
+- **Zero external crates & crash-durable writes:** Rust `std`-only, `#![forbid(unsafe_code)]`, atomic writes (temp file `sync_all` + `.prev` backup + rename + parent-directory `fsync` durability).
+- **Multi-compositor (`--compositor <auto|hyprland|umbriel>`):** auto-detects Umbriel (`UMBRIEL_SOCKET`) or Hyprland (`HYPRLAND_INSTANCE_SIGNATURE`) and supports explicit override.
+- **Event-sourced:** on Hyprland, seeds from `hyprctl workspaces`/`hyprctl clients` and follows `.socket2.sock` (`openwindow`, `closewindow`, `movewindow(v2)`, `renameworkspace`, workspace events). On Umbriel, seeds from `umbriel msg windows` and follows `umbriel msg subscribe`.
+- **Umbriel native restore (`--restore`):** generates `$XDG_CONFIG_HOME/umbriel/session-restore.toml` with `[[window_rule]]` entries (`match.at_startup = true`, `match.app_id`, `action.workspace`), validates with `umbriel config validate`, reloads with `umbriel msg config-reload`, and spawns each saved command via `umbriel msg spawn`.
 - **AppImage & sandbox aware:** resolves `/proc/<pid>/cmdline` and `/proc/<pid>/exe`, detects AppImage FUSE mounts (`/.mount_`) and recovers `APPIMAGE` from `/proc/<pid>/environ` (dropping dead mount paths from `argv[1..]`), and ignores `bwrap`/Flatpak shims.
 - **Desktop-entry aware:** a binary under `/usr/lib*` or `/opt` is restored through the `Exec=` of its desktop entry (matched by class stem, then by `StartupWMClass`), because such packages ship a wrapper that exports environment the ELF cannot start without. `%u`/`%f` field codes are dropped and `Terminal=true`/`DBusActivatable=true` entries are skipped. `/usr/bin` and user paths are never rewritten.
 - **`BootSettleGuard`:** protects an existing non-empty `saved-session.json` from being overwritten by a smaller partial session during the startup settle window (`boot_settle_secs`, default `30`s) until either the pre-boot entry count is reached or the window expires.
@@ -31,11 +33,13 @@ By default `scripts/install.sh` installs the binary to `~/.local/bin/hypr-sessio
 
 | Flag | Meaning |
 |---|---|
-| `--once` | Print the JSON that would be written and exit (reads `hyprctl` only, never the socket) |
+| `--once` | Print the JSON that would be written and exit (reads compositor IPC only, never the event stream) |
 | `--write` | Write the current session now (repairs a stale file, bypassing `BootSettleGuard`), then exit |
-| `--dry-run` | Log each write instead of performing it |
-| `--socket PATH` | Explicit event socket (default: `$XDG_RUNTIME_DIR/hypr/<sig>/.socket2.sock`) |
-| `--out PATH` | Explicit output file (default: `$XDG_CONFIG_HOME/hypr/saved-session.json`) |
+| `--compositor C` | `auto`, `hyprland`, or `umbriel` (default: `auto` from `UMBRIEL_SOCKET` / `HYPRLAND_INSTANCE_SIGNATURE`) |
+| `--restore` | Restore saved session (Umbriel: generates `session-restore.toml` with `match.at_startup = true`, validates, reloads, and runs `umbriel msg spawn`) |
+| `--dry-run` | Log each write (or Umbriel restore plan) instead of performing it |
+| `--socket PATH` | Explicit Hyprland event socket (default: `$XDG_RUNTIME_DIR/hypr/<sig>/.socket2.sock`) |
+| `--out PATH` | Explicit output file (default: `$XDG_CONFIG_HOME/<hypr\|umbriel>/saved-session.json`) |
 | `--config PATH` | Explicit config file (default: `$XDG_CONFIG_HOME/hypr-session-track/config.conf`) |
 | `--settle-secs N` | Override `boot_settle_secs` (default: `30`) |
 | `-h`, `--help` | Show help |
