@@ -89,6 +89,9 @@ pub fn detect_compositor() -> Compositor {
 
 /// Default boot-time settle window in seconds.
 pub const DEFAULT_BOOT_SETTLE_SECS: u64 = 30;
+/// How long a disappearance must last before it is saved (see [`ShrinkGate`]).
+pub const DEFAULT_SHRINK_DELAY_SECS: u64 = 10;
+const MAX_SHRINK_DELAY_SECS: u64 = 3600;
 
 /// Default boot-time settle window before a smaller session may replace an
 /// existing non-empty `saved-session.json`.
@@ -146,6 +149,7 @@ pub struct Config {
     pub extra_ignore_classes: Vec<String>,
     pub class_commands: BTreeMap<String, String>,
     pub boot_settle_secs: u64,
+    pub shrink_delay_secs: u64,
     pub special_workspace_target: SpecialWorkspaceTarget,
 }
 
@@ -155,6 +159,7 @@ impl Default for Config {
             extra_ignore_classes: Vec::new(),
             class_commands: BTreeMap::new(),
             boot_settle_secs: DEFAULT_BOOT_SETTLE_SECS,
+            shrink_delay_secs: DEFAULT_SHRINK_DELAY_SECS,
             special_workspace_target: SpecialWorkspaceTarget::default(),
         }
     }
@@ -218,6 +223,16 @@ impl Config {
                     config.boot_settle_secs = val.parse::<u64>().map_err(|err| {
                         format!("line {line_no}: invalid boot_settle_secs {val:?}: {err}")
                     })?;
+                }
+                "shrink_delay_secs" => {
+                    config.shrink_delay_secs = match val.parse::<u64>() {
+                        Ok(secs) if secs <= MAX_SHRINK_DELAY_SECS => secs,
+                        _ => {
+                            return Err(format!(
+                                "line {line_no}: shrink_delay_secs must be 0..={MAX_SHRINK_DELAY_SECS}, got {val:?}"
+                            ));
+                        }
+                    };
                 }
                 "special_workspace_target" => {
                     config.special_workspace_target = SpecialWorkspaceTarget::parse(val)
@@ -1686,6 +1701,101 @@ impl BootSettleGuard {
     }
 }
 
+/// Holds back disappearances, so that apps closing while the machine shuts
+/// down are never saved as closed.
+///
+/// An entry that was saved and is now missing stays in the set to write until
+/// `delay` passes without a further disappearance. Additions and workspace
+/// moves go through at once. Nothing held here is persisted: if the tracker is
+/// terminated (SIGTERM and SIGINT keep their default action) or loses the
+/// compositor first, the pending shrink simply dies with the process.
+#[derive(Debug, Clone)]
+pub struct ShrinkGate {
+    delay: Duration,
+    saved: Vec<Entry>,
+    held: Vec<String>,
+    deadline: Option<Instant>,
+}
+
+impl ShrinkGate {
+    /// `saved` is what the session file holds right now.
+    pub fn new(saved: Vec<Entry>, delay: Duration) -> Self {
+        Self {
+            delay,
+            saved,
+            held: Vec::new(),
+            deadline: None,
+        }
+    }
+
+    /// The set last persisted.
+    pub fn saved(&self) -> &[Entry] {
+        &self.saved
+    }
+
+    /// When the pending shrink becomes due, if one is pending.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Records a successful write.
+    pub fn mark_saved(&mut self, entries: Vec<Entry>) {
+        self.saved = entries;
+    }
+
+    /// Forgets the pending shrink; it gets a full delay when seen again.
+    pub fn reset(&mut self) {
+        self.held.clear();
+        self.deadline = None;
+    }
+
+    /// The set the file should hold at `now`, given the live `current` set.
+    pub fn plan(&mut self, current: Vec<Entry>, now: Instant) -> Vec<Entry> {
+        let missing: Vec<Entry> = self
+            .saved
+            .iter()
+            .filter(|old| !current.iter().any(|new| new.cmd == old.cmd))
+            .cloned()
+            .collect();
+        if missing.is_empty() || self.delay.is_zero() {
+            self.reset();
+            return current;
+        }
+        if missing.iter().any(|entry| !self.held.contains(&entry.cmd)) {
+            self.deadline = now.checked_add(self.delay);
+        }
+        if self.deadline.is_some_and(|due| now >= due) {
+            self.reset();
+            return current;
+        }
+        self.held = missing.iter().map(|entry| entry.cmd.clone()).collect();
+        // Nothing new to record: keep the file (and its order) exactly as is.
+        if current.iter().all(|entry| self.saved.contains(entry)) {
+            return self.saved.clone();
+        }
+        let mut union = current;
+        union.extend(missing);
+        union.sort_by(|left, right| {
+            let key = |e: &Entry| {
+                (
+                    is_special_workspace(&e.workspace),
+                    workspace_rank(&e.workspace),
+                )
+            };
+            (key(left), &left.cmd).cmp(&(key(right), &right.cmd))
+        });
+        union
+    }
+}
+
+/// Reads the entries currently persisted in `path` (empty if missing or invalid).
+pub fn read_saved_entries(path: &Path) -> Vec<Entry> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|content| umbriel::parse_saved_session(&content).ok())
+        .unwrap_or_default()
+}
+
 /// JSON string escaping for the fields we emit (`\` and `"` plus controls).
 pub fn escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -3067,6 +3177,67 @@ org.example.App = "/usr/local/bin/example --flag"
         };
         assert_eq!(resolve_restore_command(&unrescuable, &dirs, &probe), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn apps(names: &[&str]) -> Vec<Entry> {
+        names
+            .iter()
+            .map(|name| Entry {
+                workspace: "1".to_string(),
+                cmd: (*name).to_string(),
+                class: (*name).to_string(),
+            })
+            .collect()
+    }
+
+    const FIVE: [&str; 5] = ["a", "b", "c", "d", "e"];
+
+    #[test]
+    fn shrink_gate_reboot_cascade_never_reaches_the_file() {
+        let start = Instant::now();
+        let secs = |n| start + Duration::from_secs(n);
+        let mut gate = ShrinkGate::new(apps(&FIVE), Duration::from_secs(10));
+        // 5 -> 4 -> 1 -> 0; each new disappearance restarts the delay.
+        assert_eq!(gate.plan(apps(&FIVE[..4]), secs(0)), apps(&FIVE));
+        assert_eq!(gate.plan(apps(&FIVE[..1]), secs(8)), apps(&FIVE));
+        assert_eq!(gate.plan(Vec::new(), secs(16)), apps(&FIVE));
+        assert_eq!(gate.plan(Vec::new(), secs(25)), apps(&FIVE));
+        assert_eq!(gate.deadline(), Some(secs(26)));
+    }
+
+    #[test]
+    fn shrink_gate_writes_a_close_that_survives_the_delay() {
+        let start = Instant::now();
+        let secs = |n| start + Duration::from_secs(n);
+        let mut gate = ShrinkGate::new(apps(&FIVE), Duration::from_secs(10));
+        assert_eq!(gate.plan(apps(&FIVE[..4]), secs(0)), apps(&FIVE));
+        assert_eq!(gate.plan(apps(&FIVE[..4]), secs(9)), apps(&FIVE));
+        assert_eq!(gate.plan(apps(&FIVE[..4]), secs(10)), apps(&FIVE[..4]));
+        assert_eq!(gate.deadline(), None);
+    }
+
+    #[test]
+    fn shrink_gate_adds_at_once_and_forgets_reappearances() {
+        let start = Instant::now();
+        let mut gate = ShrinkGate::new(apps(&FIVE[..4]), Duration::from_secs(10));
+        assert_eq!(gate.plan(apps(&FIVE), start), apps(&FIVE));
+        gate.mark_saved(apps(&FIVE[..4]));
+        assert_eq!(gate.plan(apps(&["a", "e"]), start), apps(&FIVE));
+        assert!(gate.deadline().is_some());
+        assert_eq!(gate.plan(apps(&FIVE[..4]), start), apps(&FIVE[..4]));
+        assert_eq!(gate.deadline(), None);
+    }
+
+    #[test]
+    fn shrink_gate_with_zero_delay_passes_through() {
+        let mut gate = ShrinkGate::new(apps(&FIVE), Duration::ZERO);
+        assert_eq!(
+            gate.plan(apps(&FIVE[..1]), Instant::now()),
+            apps(&FIVE[..1])
+        );
+        let parsed = Config::parse("shrink_delay_secs = 3").map(|c| c.shrink_delay_secs);
+        assert_eq!(parsed, Ok(3));
+        assert!(Config::parse("shrink_delay_secs = 99999").is_err());
     }
 
     /// Isolated directory under the session temp root.

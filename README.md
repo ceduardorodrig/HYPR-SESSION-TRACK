@@ -89,6 +89,7 @@ See [`examples/psicopompo-autostart.lua`](examples/psicopompo-autostart.lua) for
 ## AppImage & `BootSettleGuard` Behavior
 
 - **AppImage resolution:** When `/proc/<pid>/cmdline` or `/proc/<pid>/exe` points inside a `/.mount_` FUSE directory, `hypr-session-track` reads `APPIMAGE=` from `/proc/<pid>/environ` and replaces `argv[0]`. If `argv[1..]` also contains a `/.mount_` path (e.g. `app.asar`), `argv[1..]` is dropped so vanished FUSE mount paths never leak into `saved-session.json`. Child processes (e.g. `/bin/sh`) that merely inherit `APPIMAGE` in their environment are not rewritten.
+- **`ShrinkGate`:** additions are saved at once; a disappearance is saved only after `shrink_delay_secs` (default `10`) without further closes. Pending removals are dropped if the tracker is stopped or loses the compositor, so apps closing during a reboot or logout stay saved. An app closed less than the delay before a shutdown is therefore restored.
 - **`BootSettleGuard`:** At startup, the daemon counts the entries already present in `saved-session.json` (`pre_boot_len`) and **does not** write the initial `hyprctl` seed. During the settle window (`boot_settle_secs`), any event that would shrink the session below `pre_boot_len` is deferred (a 2s socket read timeout ensures a pending flush commits promptly once the window expires). Once `entries.len() >= pre_boot_len` or the window elapses, normal immediate writes resume.
 
 ## License
