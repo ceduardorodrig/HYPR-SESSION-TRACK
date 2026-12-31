@@ -2,9 +2,9 @@
 //!
 //! Seeds from `hyprctl clients` (text, no jq), then follows
 //! `$XDG_RUNTIME_DIR/hypr/<signature>/.socket2.sock` and rewrites
-//! `$XDG_CONFIG_HOME/hypr/saved-session.json` on every accepted change (atomic,
-//! no timer) with the full current set. The output is consumed by
-//! `lua/session-restore.lua`.
+//! `$XDG_CONFIG_HOME/hypr/saved-session.json` (atomic): additions at once,
+//! removals only after `shrink_delay_secs` (see `ShrinkGate`). The output is
+//! consumed by `lua/session-restore.lua`.
 //!
 //! Usage: see `--help`. `--once` prints the JSON and exits without touching
 //! the socket.
@@ -21,10 +21,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use hypr_session_track::{
-    BootSettleGuard, Compositor, Config, Entry, Tracker, default_config_path, default_out_path_for,
-    default_umbriel_restore_path, desktop_dirs, detect_compositor, launchable,
-    parse_compositor_arg, read_saved_entry_count, render_json, resolve_restore_command, umbriel,
-    write_atomic, write_session,
+    BootSettleGuard, Compositor, Config, ShrinkGate, Tracker, default_config_path,
+    default_out_path_for, default_umbriel_restore_path, desktop_dirs, detect_compositor,
+    launchable, parse_compositor_arg, read_saved_entries, read_saved_entry_count, render_json,
+    resolve_restore_command, umbriel, write_atomic, write_session,
 };
 
 macro_rules! log {
@@ -93,6 +93,7 @@ fn run() -> Result<(), String> {
     );
 
     let settle_window = config.boot_settle_window();
+    let shrink_delay = Duration::from_secs(config.shrink_delay_secs);
     let mut tracker = Tracker::with_compositor(config, compositor);
     seed(&mut tracker);
 
@@ -107,9 +108,9 @@ fn run() -> Result<(), String> {
     // same guards as the live path (never empty, keeps `.prev`), bypassing the
     // boot settle guard so manual writes always apply immediately, then exits.
     if options.write {
-        let mut last = None;
+        let mut gate = ShrinkGate::new(read_saved_entries(&out), Duration::ZERO);
         let mut guard = BootSettleGuard::disabled();
-        commit(&mut tracker, &out, options.dry_run, &mut last, &mut guard);
+        commit(&mut tracker, &out, options.dry_run, &mut gate, &mut guard);
         return Ok(());
     }
 
@@ -120,9 +121,22 @@ fn run() -> Result<(), String> {
                 return Err(format!("event socket not found: {}", socket.display()));
             }
             log!("using event socket {}", socket.display());
-            watch_hyprland(&socket, &mut tracker, &out, options.dry_run, settle_window)
+            let state = WatchState::new(
+                &mut tracker,
+                &out,
+                options.dry_run,
+                settle_window,
+                shrink_delay,
+            );
+            watch_hyprland(&socket, state)
         }
-        Compositor::Umbriel => watch_umbriel(&mut tracker, &out, options.dry_run, settle_window),
+        Compositor::Umbriel => watch_umbriel(WatchState::new(
+            &mut tracker,
+            &out,
+            options.dry_run,
+            settle_window,
+            shrink_delay,
+        )),
     }
 }
 
@@ -221,7 +235,7 @@ struct WatchState<'a> {
     tracker: &'a mut Tracker,
     out: &'a Path,
     dry_run: bool,
-    last_written: Option<Vec<Entry>>,
+    gate: ShrinkGate,
     guard: BootSettleGuard,
     pending_flush: bool,
 }
@@ -232,12 +246,13 @@ impl<'a> WatchState<'a> {
         out: &'a Path,
         dry_run: bool,
         settle_window: Duration,
+        shrink_delay: Duration,
     ) -> Self {
         Self {
             tracker,
             out,
             dry_run,
-            last_written: None,
+            gate: ShrinkGate::new(read_saved_entries(out), shrink_delay),
             guard: init_boot_guard(out, settle_window),
             pending_flush: false,
         }
@@ -248,51 +263,58 @@ impl<'a> WatchState<'a> {
             self.tracker,
             self.out,
             self.dry_run,
-            &mut self.last_written,
+            &mut self.gate,
             &mut self.guard,
         );
     }
 
-    fn flush_if_settled(&mut self) {
-        if self.pending_flush {
+    /// How long the event loop may block before [`Self::tick`] has work to do.
+    fn wait(&self) -> Option<Duration> {
+        let due = self.gate.deadline().map(|due| {
+            due.saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(10))
+        });
+        if self.guard.is_settled() {
+            return due;
+        }
+        let poll = Duration::from_secs(2);
+        Some(due.map_or(poll, |due| due.min(poll)))
+    }
+
+    /// Runs whatever time alone has made due.
+    fn tick(&mut self) {
+        if !self.guard.is_settled() {
             let entries_len = self.tracker.entries().len();
-            if self.guard.allow_write(entries_len, Instant::now()) {
-                commit(
-                    self.tracker,
-                    self.out,
-                    self.dry_run,
-                    &mut self.last_written,
-                    &mut self.guard,
-                );
-                self.pending_flush = false;
+            if self.pending_flush && self.guard.allow_write(entries_len, Instant::now()) {
+                self.commit_now();
             }
+            let _ = self.guard.allow_write(0, Instant::now());
+        }
+        if self
+            .gate
+            .deadline()
+            .is_some_and(|due| Instant::now() >= due)
+        {
+            self.commit_now();
         }
     }
 }
 
-/// Follows the Hyprland event socket until it closes. Every accepted change is
-/// written immediately: there is no timer, so the file can never be behind reality.
-fn watch_hyprland(
-    socket: &Path,
-    tracker: &mut Tracker,
-    out: &Path,
-    dry_run: bool,
-    settle_window: Duration,
-) -> Result<(), String> {
+/// Follows the Hyprland event socket until it closes. Additions are written
+/// immediately; disappearances wait in the [`ShrinkGate`], which is dropped
+/// unwritten when the socket goes away.
+fn watch_hyprland(socket: &Path, mut state: WatchState<'_>) -> Result<(), String> {
     let mut stream = UnixStream::connect(socket)
         .map_err(|err| format!("cannot connect to {}: {err}", socket.display()))?;
-    log!("connected; every accepted change is written immediately");
+    log!("connected; additions are written immediately, removals after a delay");
 
     let mut buffer = [0u8; 8192];
     let mut pending: Vec<u8> = Vec::new();
-    let mut state = WatchState::new(tracker, out, dry_run, settle_window);
-    let mut timeout_active = !state.guard.is_settled();
-    if timeout_active && let Err(err) = stream.set_read_timeout(Some(Duration::from_secs(2))) {
-        log!("cannot set read timeout: {err}");
-        timeout_active = false;
-    }
 
     loop {
+        if let Err(err) = stream.set_read_timeout(state.wait()) {
+            log!("cannot set read timeout: {err}");
+        }
         match stream.read(&mut buffer) {
             Ok(0) => return Err("compositor closed the event socket".to_string()),
             Ok(count) => {
@@ -302,14 +324,9 @@ fn watch_hyprland(
                     let line = String::from_utf8_lossy(&raw[..raw.len().saturating_sub(1)]);
                     if state.tracker.apply_event(&line) {
                         state.commit_now();
-                        if timeout_active && state.guard.is_settled() {
-                            if let Err(err) = stream.set_read_timeout(None) {
-                                log!("cannot clear read timeout: {err}");
-                            }
-                            timeout_active = false;
-                        }
                     }
                 }
+                state.tick();
             }
             Err(err)
                 if matches!(
@@ -317,15 +334,7 @@ fn watch_hyprland(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                state.flush_if_settled();
-                if timeout_active
-                    && (state.guard.is_settled() || state.guard.allow_write(0, Instant::now()))
-                {
-                    if let Err(err) = stream.set_read_timeout(None) {
-                        log!("cannot clear read timeout: {err}");
-                    }
-                    timeout_active = false;
-                }
+                state.tick();
             }
             Err(err) => return Err(format!("read error on {}: {err}", socket.display())),
         }
@@ -333,12 +342,7 @@ fn watch_hyprland(
 }
 
 /// Follows `umbriel subscribe windows,workspaces` NDJSON stream until it closes.
-fn watch_umbriel(
-    tracker: &mut Tracker,
-    out: &Path,
-    dry_run: bool,
-    settle_window: Duration,
-) -> Result<(), String> {
+fn watch_umbriel(mut state: WatchState<'_>) -> Result<(), String> {
     let mut child = Command::new("umbriel")
         .args(["subscribe", "windows,workspaces"])
         .stdout(Stdio::piped())
@@ -368,20 +372,17 @@ fn watch_umbriel(
         }
     });
 
-    let mut state = WatchState::new(tracker, out, dry_run, settle_window);
-
     loop {
-        let msg = if state.guard.is_settled() {
-            match rx.recv() {
+        let msg = match state.wait() {
+            None => match rx.recv() {
                 Ok(item) => Some(item),
                 Err(_) => break,
-            }
-        } else {
-            match rx.recv_timeout(Duration::from_secs(2)) {
+            },
+            Some(wait) => match rx.recv_timeout(wait) {
                 Ok(item) => Some(item),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
+            },
         };
 
         match msg {
@@ -395,11 +396,9 @@ fn watch_umbriel(
                 let _ = child.wait();
                 return Err(err);
             }
-            None => {
-                state.flush_if_settled();
-                let _ = state.guard.allow_write(0, Instant::now());
-            }
+            None => {}
         }
+        state.tick();
     }
 
     let status = child
@@ -408,15 +407,15 @@ fn watch_umbriel(
     Err(format!("`umbriel subscribe` exited with {status}"))
 }
 
-/// Writes the current set when it differs from the last written one.
-/// Refuses to replace a non-empty file with an empty list, and refuses to
+/// Writes the set planned by the [`ShrinkGate`] when it differs from the saved
+/// one. Refuses to replace a non-empty file with an empty list, and refuses to
 /// shrink an existing pre-boot session during the boot settle window.
 /// Returns `false` when deferred by [`BootSettleGuard`].
 fn commit(
     tracker: &mut Tracker,
     out: &Path,
     dry_run: bool,
-    last: &mut Option<Vec<Entry>>,
+    gate: &mut ShrinkGate,
     guard: &mut BootSettleGuard,
 ) -> bool {
     // `openwindow` carries no PID: fill the gaps so the command chain can read
@@ -431,7 +430,21 @@ fn commit(
         }
     }
 
-    let entries = tracker.entries();
+    let current = tracker.entries();
+    let now = Instant::now();
+    if !current.is_empty() && !guard.allow_write(current.len(), now) {
+        gate.reset();
+        if guard.should_log_refusal(current.len()) {
+            log!(
+                "boot settle guard: refusing to shrink {} -> {} entries during settle window; keeping {}",
+                guard.pre_boot_len(),
+                current.len(),
+                out.display()
+            );
+        }
+        return false;
+    }
+    let entries = gate.plan(current, now);
     if entries.is_empty() {
         log!(
             "refusing to write an empty session ({} tracked window(s)); keeping {}",
@@ -440,18 +453,7 @@ fn commit(
         );
         return true;
     }
-    if !guard.allow_write(entries.len(), Instant::now()) {
-        if guard.should_log_refusal(entries.len()) {
-            log!(
-                "boot settle guard: refusing to shrink {} -> {} entries during settle window; keeping {}",
-                guard.pre_boot_len(),
-                entries.len(),
-                out.display()
-            );
-        }
-        return false;
-    }
-    if last.as_deref() == Some(entries.as_slice()) {
+    if gate.saved() == entries.as_slice() {
         return true;
     }
 
@@ -465,14 +467,14 @@ fn commit(
             entries.len(),
             summary.join(", ")
         );
-        *last = Some(entries);
+        gate.mark_saved(entries);
         return true;
     }
 
     match write_session(out, &render_json(&entries)) {
         Ok(()) => {
             log!("wrote {} entries to {}", entries.len(), out.display());
-            *last = Some(entries);
+            gate.mark_saved(entries);
         }
         // Not fatal: the next event retries with the then-current set.
         Err(err) => log!("write failed: {err}"),
