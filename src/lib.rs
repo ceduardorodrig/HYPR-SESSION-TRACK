@@ -2567,8 +2567,13 @@ org.example.App = "/usr/local/bin/example --flag"
         assert!(fs::create_dir_all(proc_lib.join("70")).is_ok());
         assert!(fs::write(proc_lib.join("70/cmdline"), b"/usr/lib/stremio/stremio\0").is_ok());
         let dirs = [apps];
-        let installed =
-            |program: &str| program == "/usr/lib/stremio/stremio" || launchable(program);
+        // The /usr/bin binary is made up too: a real one may be a symlink into /usr/lib
+        // (`echo` is on Ubuntu 26.04), which is the other branch of this test.
+        let installed = |program: &str| {
+            program == "/usr/lib/stremio/stremio"
+                || program == "/usr/bin/session-track-fixture"
+                || launchable(program)
+        };
         assert_eq!(
             resolve_command_full(
                 &proc_lib,
@@ -2584,7 +2589,7 @@ org.example.App = "/usr/local/bin/example --flag"
         // argv[0] under /usr/bin: untouched, no desktop lookup.
         let proc_bin = dir.join("proc_bin");
         assert!(fs::create_dir_all(proc_bin.join("71")).is_ok());
-        assert!(fs::write(proc_bin.join("71/cmdline"), b"/bin/echo\0hi\0").is_ok());
+        assert!(fs::write(proc_bin.join("71/cmdline"), b"/usr/bin/session-track-fixture\0hi\0").is_ok());
         assert_eq!(
             resolve_command_full(
                 &proc_bin,
@@ -2594,7 +2599,7 @@ org.example.App = "/usr/local/bin/example --flag"
                 Some(&dirs),
                 Some(&installed)
             ),
-            "/bin/echo hi"
+            "/usr/bin/session-track-fixture hi"
         );
         let _ = fs::remove_dir_all(&dir);
     }
