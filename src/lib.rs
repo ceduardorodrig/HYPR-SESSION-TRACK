@@ -2589,7 +2589,13 @@ org.example.App = "/usr/local/bin/example --flag"
         // argv[0] under /usr/bin: untouched, no desktop lookup.
         let proc_bin = dir.join("proc_bin");
         assert!(fs::create_dir_all(proc_bin.join("71")).is_ok());
-        assert!(fs::write(proc_bin.join("71/cmdline"), b"/usr/bin/session-track-fixture\0hi\0").is_ok());
+        assert!(
+            fs::write(
+                proc_bin.join("71/cmdline"),
+                b"/usr/bin/session-track-fixture\0hi\0"
+            )
+            .is_ok()
+        );
         assert_eq!(
             resolve_command_full(
                 &proc_bin,
